@@ -88,7 +88,7 @@ func finishDisplayAndCUDA(ctx context.Context, host sys.Host, cfg config.Config,
 		if allow == "" {
 			opts.warnf("host_display=%s is configured, but no selected GPU has boot_vga=1; skipping display modules", cfg.HostDisplay)
 		} else {
-			if err := loadDisplayModules(ctx, host, allow, opts); err != nil {
+			if err := loadDisplayModules(ctx, host, allow, cfg.HostDisplay == config.HostDisplayConsole, opts); err != nil {
 				return err
 			}
 		}
@@ -129,14 +129,21 @@ func stopDisplayManagerIfNeeded(ctx context.Context, host sys.Host, opts Options
 	return true, nil
 }
 
-func loadDisplayModules(ctx context.Context, host sys.Host, gpuAllow string, opts Options) error {
+func loadDisplayModules(ctx context.Context, host sys.Host, gpuAllow string, fbdev bool, opts Options) error {
 	if gpuAllow == "" {
 		return exitErr(ExitRefused, "refusing to load nvidia_modeset/nvidia_drm with empty gpu_allow")
 	}
 	if err := loadKernelModule(ctx, host, "nvidia_modeset", []string{"gpu_allow=" + gpuAllow}, opts); err != nil {
 		return err
 	}
-	return loadKernelModule(ctx, host, "nvidia_drm", []string{"modeset=1", "fbdev=1", "gpu_allow=" + gpuAllow}, opts)
+	// Desktop mode uses fbdev=0: nvidia-drm's fbdev console is known to hang
+	// VT switches / Xorg on some kernels, and the desktop itself provides the
+	// display. Console mode keeps fbdev=1 so the text TTY stays visible.
+	fbdevArg := "fbdev=0"
+	if fbdev {
+		fbdevArg = "fbdev=1"
+	}
+	return loadKernelModule(ctx, host, "nvidia_drm", []string{"modeset=1", fbdevArg, "gpu_allow=" + gpuAllow}, opts)
 }
 
 // ensureDeviceNodes creates missing /dev/nvidia* device nodes (including
