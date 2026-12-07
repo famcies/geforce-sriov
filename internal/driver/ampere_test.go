@@ -44,18 +44,18 @@ func TestAmperePatchPlanAndTypeTableScaling(t *testing.T) {
 			card.IsBootGPU = tc.isBoot
 			plan := BuildPatchPlan(major, []CardInfo{card}, cfg)
 			if plan.Major != major || plan.NeedVFCount || plan.VFCountCfg || !plan.HetShortfall ||
-				!plan.LiveMigration || !plan.DCUnlocks || plan.BlackwellMIG || !plan.SkipBinaryScheduler || plan.KeepBootDisplay != tc.wantDisp {
-				t.Fatalf("BuildPatchPlan(major=%d, mode=%s, boot=%v) = %+v, want NeedVFCount=false VFCountCfg=false HetShortfall=true SkipBinaryScheduler=true KeepBootDisplay=%v",
+				!plan.LiveMigration || !plan.DCUnlocks || plan.BlackwellMIG || plan.SkipBinaryScheduler || plan.KeepBootDisplay != tc.wantDisp {
+				t.Fatalf("BuildPatchPlan(major=%d, mode=%s, boot=%v) = %+v, want NeedVFCount=false VFCountCfg=false HetShortfall=true SkipBinaryScheduler=false KeepBootDisplay=%v",
 					major, tc.mode, tc.isBoot, plan, tc.wantDisp)
 			}
 		}
 
-		// Opt-out openc_scheduler=off falls back to binary scheduler row.
-		cfgBinSched := config.Default()
-		cfgBinSched.BDFs = []devices.BDF{pf}
-		cfgBinSched.OpenCScheduler = false
-		if pBin := BuildPatchPlan(major, []CardInfo{rtx3090}, cfgBinSched); pBin.SkipBinaryScheduler {
-			t.Fatalf("BuildPatchPlan(major=%d, OpenCScheduler=false) = %+v, want SkipBinaryScheduler=false", major, pBin)
+		// Opt-in openc_scheduler=on skips binary scheduler row in favor of cprm-nostall-nvc.patch.
+		cfgOpenCSched := config.Default()
+		cfgOpenCSched.BDFs = []devices.BDF{pf}
+		cfgOpenCSched.OpenCScheduler = true
+		if pOpenC := BuildPatchPlan(major, []CardInfo{rtx3090}, cfgOpenCSched); !pOpenC.SkipBinaryScheduler {
+			t.Fatalf("BuildPatchPlan(major=%d, OpenCScheduler=true) = %+v, want SkipBinaryScheduler=true", major, pOpenC)
 		}
 
 		// Ampere >16 VFs with ARI enabled triggers 1-byte vf-count-cfg.

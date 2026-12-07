@@ -189,6 +189,19 @@ int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_t
 #endif
 `
 
+const fakeHostVGPUVFIOPciCoreC = `int nv_vfio_pci_get_device_state(struct vfio_device *core_vdev,
+                             enum vfio_device_mig_state *curr_state)
+{
+    vgpu_dev_t *vgpu_dev = nv_vfio_pci_get_vgpu(core_vdev);
+    if (!vgpu_dev)
+        return -EINVAL;
+
+    *curr_state = vgpu_dev->migration_info.vfio_device_state;
+
+    return 0;
+}
+`
+
 const fakeHostNVC = "" +
 	"\n" +
 	"static irqreturn_t   nvidia_isr_common_bh   (void *);\n" +
@@ -198,6 +211,12 @@ const fakeHostNVC = "" +
 	"\n" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
+	"\n" +
+	"    nv_drivers_exit();\n" +
+	"\n" +
+	"    nv_module_exit(sp);\n" +
+	"\n" +
+	"    nv_caps_imex_exit();\n" +
 	"}\n" +
 	"\n" +
 	"int\n" +
@@ -251,6 +270,50 @@ const fakeHostNVC = "" +
 	"        // set another timeout 1 sec in the future:\n" +
 	"        mod_timer(&nvl->rc_timer.kernel_timer, jiffies + HZ);\n" +
 	"    }\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_suspend(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action,\n" +
+	"    NvBool is_procfs_suspend\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_resume(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_suspend(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    return err;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_resume(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    return err;\n" +
+	"}\n"
+
+const fakeHostNVPciC = "" +
+	"static void\n" +
+	"nv_pci_shutdown(struct pci_dev *pci_dev)\n" +
+	"{\n" +
+	"    nv_linux_state_t *nvl = pci_get_drvdata(pci_dev);\n" +
+	"    if (!nvl || (nvl->pci_dev != pci_dev))\n" +
+	"        return;\n" +
 	"}\n"
 
 const fakeGuestDRMC = "" +
@@ -329,8 +392,10 @@ func setupDriverBuildHost(h *sys.FakeHost, kernel, driverVer string) {
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv-kernel.o_binary", "FAKE_NV_KERNEL_OBJ")
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/common/inc/nv-linux.h", fakeHostNVLinuxH)
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv.c", fakeHostNVC)
+	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv-pci.c", fakeHostNVPciC)
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/os-interface.c", fakeHostOSInterfaceC)
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeHostVGPUVFIOC)
+	h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeHostVGPUVFIOPciCoreC)
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/Makefile", "modules:\n")
 	h.AddFile("/usr/src/nvidia-"+driverVer+"/Kbuild", "obj-m := nvidia.o\n")
 	h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+driverVer, "STOCK_PLUGIN")
@@ -349,8 +414,10 @@ func newDriverExecHandler(h *sys.FakeHost, driverVer string) func(env []string, 
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv-kernel.o_binary", "FAKE_NV_KERNEL_OBJ_"+driverVer)
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/common/inc/nv-linux.h", fakeHostNVLinuxH)
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv.c", fakeHostNVC)
+				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/nv-pci.c", fakeHostNVPciC)
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia/os-interface.c", fakeHostOSInterfaceC)
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeHostVGPUVFIOC)
+				h.AddFile("/usr/src/nvidia-"+driverVer+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeHostVGPUVFIOPciCoreC)
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/Makefile", "modules:\n")
 				h.AddFile("/usr/src/nvidia-"+driverVer+"/Kbuild", "obj-m := nvidia.o\n")
 				h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+driverVer, "STOCK_PLUGIN_"+driverVer)
@@ -812,29 +879,57 @@ func TestApplyImmediateActivationInProcess(t *testing.T) {
 
 	// nvidia NOT loaded -> immediate in-process activate.Run!
 	h.AddFile("/proc/modules", "")
-	h.AddFile("/usr/lib/nvidia/sriov-manage", "#!/bin/sh\n")
-
-	baseExec := newDriverExecHandler(h, "620.70.04")
-	h.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
-		if name == "/usr/lib/nvidia/sriov-manage" {
-			// Simulate sriov-manage -e creating 4 VFs bound to nvidia.
+	h.AddFile("/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/driver_override", "\n")
+	h.AddFile("/sys/bus/pci/drivers/nvidia/bind", "")
+	h.AddFile("/sys/bus/pci/drivers/nvidia/unbind", "")
+	h.WriteHook = func(resolvedPath string, data []byte) error {
+		val := strings.TrimSpace(string(data))
+		if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/unbind") {
+			if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				_ = h.Remove(filepath.Join(real, "driver"))
+			}
+			return nil
+		}
+		if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/bind") {
+			drv := filepath.Base(filepath.Dir(resolvedPath))
+			if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				h.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+drv)
+			}
+			return nil
+		}
+		if resolvedPath == "/sys/bus/pci/drivers_probe" {
+			if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				if ov, err := sys.ReadTrimmed(h, filepath.Join(real, "driver_override")); err == nil && ov != "" {
+					h.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+ov)
+				}
+			}
+			return nil
+		}
+		if strings.HasSuffix(resolvedPath, "/sriov_numvfs") && val == "4" {
 			pfReal := "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0"
-			h.AddFile(pfReal+"/sriov_numvfs", "4\n")
 			h.AddFile(pfReal+"/nvidia/creatable_vgpu_types", "ID Type\n1001 NVIDIA-B-4Q\n")
 			for i := 0; i < 4; i++ {
 				vfBDF := fmt.Sprintf("0000:01:00.%d", i+4)
 				vfDir := "/sys/bus/pci/devices/" + vfBDF
 				h.AddFile(vfDir+"/vendor", "0x10de\n")
+				h.AddFile(vfDir+"/driver_override", "\n")
 				h.AddFile(vfDir+"/power/control", "auto\n")
 				h.AddFile(vfDir+"/power/runtime_status", "active\n")
 				h.AddFile(vfDir+"/nvidia/current_vgpu_type", "0\n")
 				h.AddSymlink(vfDir+"/physfn", pfReal)
-				h.AddSymlink(vfDir+"/driver", "/sys/bus/pci/drivers/nvidia")
 				h.AddSymlink(pfReal+fmt.Sprintf("/virtfn%d", i), vfDir)
 			}
-			return sys.ExecResult{ExitCode: 0}, nil
 		}
+		return nil
+	}
+
+	baseExec := newDriverExecHandler(h, "620.70.04")
+	h.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
 		if name == "modprobe" {
+			if len(args) > 0 && args[0] == "pci-pf-stub" {
+				h.AddFile("/sys/bus/pci/drivers/pci-pf-stub/bind", "")
+				h.AddFile("/sys/bus/pci/drivers/pci-pf-stub/unbind", "")
+			}
 			if len(args) > 0 && args[0] == "nvidia" {
 				pfReal := "/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0"
 				h.AddSymlink(pfReal+"/driver", "/sys/bus/pci/drivers/nvidia")
@@ -1427,8 +1522,10 @@ func TestSetup_ForcePropagatesRebuildToDriverPrepare(t *testing.T) {
 	h.AddFile("/usr/src/nvidia-620.70.04/Kbuild", "obj-m := nvidia.o\n")
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-kernel.o_binary", "STOCK-OBJ")
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeHostNVC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeHostNVPciC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeHostOSInterfaceC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeHostVGPUVFIOC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeHostVGPUVFIOPciCoreC)
 	h.AddFileBytes("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", []byte("STOCK-PLUGIN"), 0o755)
 	h.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so.620.70.04")
 	h.AddFile("/lib/modules/"+kver+"/updates/dkms/nvidia.ko", "EXISTING-PATCHED-KO")
@@ -1445,7 +1542,7 @@ func TestSetup_ForcePropagatesRebuildToDriverPrepare(t *testing.T) {
 		LiveMigration:       true,
 		DCUnlocks:           true,
 		HetShortfall:        true,
-		OpenCScheduler:      true,
+		OpenCScheduler:      false,
 		GrCaps:              true,
 		SourcePatchesSHA256: driver.ComputeSourcePatchesHash(config.Default(), "620.70.04", "", nil),
 		P2P:                 config.P2POn,
@@ -2106,6 +2203,7 @@ func TestSetupV060FlagsParseAndReproducibleRoundTrip(t *testing.T) {
 		"--dc-unlocks", "off",
 		"--tensor-fp32", "off",
 		"--mig", "off",
+		"--openc-scheduler", "on",
 		"--p2p", "cross",
 	}
 	f, err := ParseFlags(h, args)
@@ -2135,6 +2233,9 @@ func TestSetupV060FlagsParseAndReproducibleRoundTrip(t *testing.T) {
 	if !f.MIGSet || f.MIG {
 		t.Fatalf("MIG = (%v, set=%v), want (false, true)", f.MIG, f.MIGSet)
 	}
+	if !f.OpenCSchedulerSet || !f.OpenCScheduler {
+		t.Fatalf("OpenCScheduler = (%v, set=%v), want (true, true)", f.OpenCScheduler, f.OpenCSchedulerSet)
+	}
 	if !f.P2PSet || f.P2P == nil || *f.P2P != config.P2PCross {
 		t.Fatalf("P2P = (%v, set=%v), want (cross, true)", f.P2P, f.P2PSet)
 	}
@@ -2155,6 +2256,7 @@ func TestSetupV060FlagsParseAndReproducibleRoundTrip(t *testing.T) {
 		"--dc-unlocks off",
 		"--tensor-fp32 off",
 		"--mig off",
+		"--openc-scheduler on",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("reproducible command missing %q: %s", want, cmd)
@@ -2175,7 +2277,7 @@ func TestSetupV060FlagsParseAndReproducibleRoundTrip(t *testing.T) {
 		plan2.Config.VFBAR1For(b3) != "4g" || plan2.Config.VFBAR1For(b4) != "512m" ||
 		plan2.Config.LiveMigration != false || plan2.Config.DCUnlocks != false ||
 		plan2.Config.TensorFP32 != false ||
-		plan2.Config.BlackwellMIG != false || plan2.Config.P2PMode() != config.P2PCross {
+		plan2.Config.BlackwellMIG != false || !plan2.Config.OpenCScheduler || plan2.Config.P2PMode() != config.P2PCross {
 		t.Fatalf("round-trip config mismatch: %+v", plan2.Config)
 	}
 
@@ -2189,7 +2291,7 @@ func TestSetupV060FlagsParseAndReproducibleRoundTrip(t *testing.T) {
 		t.Fatalf("default buildInitialPlan: %v", err)
 	}
 	cmdDef := FormatReproducibleCommand(planDef)
-	for _, omit := range []string{"--ari", "--vf-bar1", "--live-migration", "--p2p", "--dc-unlocks", "--tensor-fp32", "--mig"} {
+	for _, omit := range []string{"--ari", "--vf-bar1", "--live-migration", "--p2p", "--dc-unlocks", "--tensor-fp32", "--mig", "--openc-scheduler"} {
 		if strings.Contains(cmdDef, omit) {
 			t.Fatalf("default reproducible command should omit %q, got: %s", omit, cmdDef)
 		}

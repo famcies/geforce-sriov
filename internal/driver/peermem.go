@@ -318,6 +318,7 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 
 	var mkRes sys.ExecResult
 	var mkErr error
+	tc := DetectKernelToolchain(h, kdir)
 	_, hasKbuildFrag := h.Stat(filepath.Join(stagedDir, "nvidia-peermem.Kbuild"))
 	_, hasTopMakefile := h.Stat(filepath.Join(scratchDir, "Makefile"))
 	if hasKbuildFrag == nil && hasTopMakefile == nil {
@@ -326,8 +327,9 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 			"SYSSRC=" + kdir,
 			"NV_KERNEL_MODULES=nvidia-peermem",
 			"KBUILD_EXTRA_SYMBOLS=" + extraSymvers,
-			"modules",
 		}
+		makeArgs = append(makeArgs, tc.MakeArgs()...)
+		makeArgs = append(makeArgs, "modules")
 		mkRes, mkErr = h.RunWithEnv(ctx, nil, scratchDir, "make", makeArgs...)
 	} else {
 		makeArgs := []string{
@@ -335,8 +337,9 @@ func BuildAndInstallPeermem(ctx context.Context, h sys.Host, opts PeermemOptions
 			"KDIR=" + kdir,
 			"SYSSRC=" + kdir,
 			"KBUILD_EXTRA_SYMBOLS=" + extraSymvers,
-			"modules",
 		}
+		makeArgs = append(makeArgs, tc.MakeArgs()...)
+		makeArgs = append(makeArgs, "modules")
 		mkRes, mkErr = h.RunWithEnv(ctx, nil, stagedDir, "make", makeArgs...)
 	}
 	if mkErr != nil || mkRes.ExitCode != 0 {

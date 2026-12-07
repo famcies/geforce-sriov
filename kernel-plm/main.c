@@ -204,4 +204,4 @@ module_exit(geforce_sriov_plm_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("geforce-sriov contributors (adapted from Zagitta/gpu-unlock)");
 MODULE_DESCRIPTION("One-shot Ampere/Ada SEC2 Booter PLM unlock helper for geforce-sriov");
-MODULE_VERSION("0.6.2");
+MODULE_VERSION("0.6.3");

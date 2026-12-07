@@ -410,7 +410,7 @@ func TestP2PConfigAndBuildRecordRoundTrip(t *testing.T) {
 	if def.P2PMode() != P2POn || !def.P2PEnabled() {
 		t.Fatalf("Default().P2PMode() = %q, want on (D-DEFAULT-DC-WS)", def.P2PMode())
 	}
-	if !def.ARI || !def.MSIX || def.VFBAR1 != VFBAR1Auto || !def.LiveMigration || !def.DCUnlocks || !def.TensorFP32 || !def.BlackwellMIG || !def.OpenCScheduler {
+	if !def.ARI || !def.MSIX || def.VFBAR1 != VFBAR1Auto || !def.LiveMigration || !def.DCUnlocks || !def.TensorFP32 || !def.BlackwellMIG || def.OpenCScheduler {
 		t.Fatalf("Default() DC/WS fields unexpected: %+v", def)
 	}
 	if def.HostDisplay != HostDisplayOff || def.HostCUDA {
@@ -420,13 +420,13 @@ func TestP2PConfigAndBuildRecordRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Format(Default): %v", err)
 	}
-	for _, wantLine := range []string{"p2p=on\n", "vf_bar1=auto\n", "live_migration=on\n", "dc_unlocks=on\n", "tensor_fp32=on\n", "mig=on\n", "openc_scheduler=on\n"} {
+	for _, wantLine := range []string{"p2p=on\n", "vf_bar1=auto\n", "live_migration=on\n", "dc_unlocks=on\n", "tensor_fp32=on\n", "mig=on\n", "openc_scheduler=off\n"} {
 		if !strings.Contains(rawDef, wantLine) {
 			t.Fatalf("Format(Default) missing %q:\n%s", wantLine, rawDef)
 		}
 	}
 
-	// 1b. Opting out of D-DEFAULT-DC-WS defaults explicitly emits =off and survives Format -> Parse.
+	// 1b. Toggling away from defaults explicitly emits the flipped values and survives Format -> Parse.
 	optOut := Default()
 	optOut.P2P = P2POff
 	optOut.VFBAR1 = VFBAR1Off
@@ -434,13 +434,13 @@ func TestP2PConfigAndBuildRecordRoundTrip(t *testing.T) {
 	optOut.DCUnlocks = false
 	optOut.TensorFP32 = false
 	optOut.BlackwellMIG = false
-	optOut.OpenCScheduler = false
+	optOut.OpenCScheduler = true
 	rawOptOut, err := Format(optOut)
 	if err != nil {
 		t.Fatalf("Format(optOut): %v", err)
 	}
 	assertHookCompatible(t, rawOptOut)
-	for _, wantLine := range []string{"p2p=off\n", "vf_bar1=off\n", "live_migration=off\n", "dc_unlocks=off\n", "tensor_fp32=off\n", "mig=off\n", "openc_scheduler=off\n"} {
+	for _, wantLine := range []string{"p2p=off\n", "vf_bar1=off\n", "live_migration=off\n", "dc_unlocks=off\n", "tensor_fp32=off\n", "mig=off\n", "openc_scheduler=on\n"} {
 		if !strings.Contains(string(rawOptOut), wantLine) {
 			t.Fatalf("Format(optOut) must explicitly emit %q:\n%s", wantLine, string(rawOptOut))
 		}
@@ -451,19 +451,19 @@ func TestP2PConfigAndBuildRecordRoundTrip(t *testing.T) {
 	}
 	if parsedOptOut.Config.P2PMode() != P2POff || parsedOptOut.Config.P2PEnabled() ||
 		parsedOptOut.Config.VFBAR1 != VFBAR1Off || parsedOptOut.Config.LiveMigration ||
-		parsedOptOut.Config.DCUnlocks || parsedOptOut.Config.TensorFP32 || parsedOptOut.Config.BlackwellMIG || parsedOptOut.Config.OpenCScheduler {
+		parsedOptOut.Config.DCUnlocks || parsedOptOut.Config.TensorFP32 || parsedOptOut.Config.BlackwellMIG || !parsedOptOut.Config.OpenCScheduler {
 		t.Fatalf("opt-out round-trip failed: %+v", parsedOptOut.Config)
 	}
 
 	// 1c. Parsing an existing config file with no p2p/vf_bar1/live_migration/dc_unlocks/tensor_fp32/mig/openc_scheduler keys
-	// inherits D-DEFAULT-DC-WS defaults cleanly.
+	// inherits D-DEFAULT-DC-WS defaults cleanly (including openc_scheduler=off).
 	legacyCfgRes, err := Parse([]byte("bdfs=0000:03:00.0\nvfs=4\n"))
 	if err != nil {
 		t.Fatalf("Parse(legacy): %v", err)
 	}
 	if legacyCfgRes.Config.P2PMode() != P2POn || legacyCfgRes.Config.VFBAR1 != VFBAR1Auto ||
 		!legacyCfgRes.Config.LiveMigration || !legacyCfgRes.Config.DCUnlocks || !legacyCfgRes.Config.TensorFP32 ||
-		!legacyCfgRes.Config.OpenCScheduler || !legacyCfgRes.Config.BlackwellMIG {
+		legacyCfgRes.Config.OpenCScheduler || !legacyCfgRes.Config.BlackwellMIG {
 		t.Fatalf("legacy config did not inherit D-DEFAULT-DC-WS defaults: %+v", legacyCfgRes.Config)
 	}
 
@@ -759,7 +759,7 @@ func TestConfigExampleMatchesDefaultsAndHookFormat(t *testing.T) {
 	}
 	if res.Config.P2PMode() != P2POn || res.Config.VFBAR1 != VFBAR1Auto ||
 		!res.Config.LiveMigration || !res.Config.DCUnlocks || !res.Config.TensorFP32 ||
-		!res.Config.OpenCScheduler || !res.Config.BlackwellMIG ||
+		res.Config.OpenCScheduler || !res.Config.BlackwellMIG ||
 		res.Config.HostDisplay != HostDisplayOff || res.Config.HostCUDA {
 		t.Fatalf("%s did not match D-DEFAULT-DC-WS defaults: %+v", p, res.Config)
 	}

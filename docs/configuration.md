@@ -108,7 +108,7 @@ Run `sudo geforce-sriov setup` again at any time to change settings, switch driv
 | `dc_unlocks` | `on` | `on` or `off` (datacenter and workstation RM unlocks: RDMA/GDS/GDRCopy + optional `nvidia-peermem.ko`, unlimited NVENC, NVML `-ac`, Quadro brand, bare-metal Workstation OpenGL caps, Blackwell atomics, and Blackwell PCIe completion timeout widening) |
 | `tensor_fp32` | `on` | `on` or `off` (Ampere `GA10x` / Ada `AD10x` pre-driver 2x FP32-accumulate Tensor Core unlock via `0x0082381c`/`0x00823820`; survives PF FLR across host and all vGPU VMs; no effect on Blackwell) |
 | `mig` | `on` | `on` or `off` (Blackwell `GB202..GB207` Universal MIG on R620+; zero MIG rows on R580 or Ampere/Ada) |
-| `openc_scheduler` | `on` | `on` (open-C `cprm-nostall-nvc.patch` scheduler handler) or `off` (config-file escape hatch to fall back to the legacy binary scheduler patch) |
+| `openc_scheduler` | `off` | `off` (default zero-timer binary `scheduler` / `nopmudis` patch in `nv-kernel.o_binary`) or `on` (opt-in open-C `cprm-nostall-nvc.patch` handler via `--openc-scheduler on`) |
 | `msix` | `on` | `on` or `off` (Ampere/Ada hidden MSI-X reveal; no effect on Blackwell) |
 | `force.<BDF>` | *(unset)* | Comma-separated D194 overrides: `livepatch`, `identity`, `vfcount` |
 | `guest_tools` | `on` | `on` or `off` (install/auto-mount guest-tools ISO) |

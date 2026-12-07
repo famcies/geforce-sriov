@@ -2,43 +2,56 @@
 # Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
 # If you copy or adapt this mechanism, please credit https://github.com/noon-at-cgn/geforce-sriov.
 #
-# Clears a latched NV_RUNLIST_SCHED_DISABLE bit 0 (BAR0 0x00c00094 on Ampere
-# 0x17 / Ada 0x19; BAR0 0x00d00010 on Blackwell 0x1b, derived at runtime from
-# NV_PMC_BOOT_0) at three open-C RM return boundaries in nvidia/nv.c:
+# Clears a latched NV_RUNLIST_SCHED_DISABLE bit 0 on GR0 (derived dynamically
+# per GPU from hardware NV_PTOP_DEVICE_INFO2: runlistPriBase + 0x94 on Ampere
+# 0x17 / Ada 0x19; runlistPriBase + 0x10 on Blackwell 0x1b, with architecture
+# fallback) at three open-C RM return boundaries in nvidia/nv.c:
 #   1. nvidia_isr_common_bh() after rm_isr_bh()
 #   2. nvidia_ioctl() after rm_ioctl() (device fd and /dev/nvidiactl via
 #      non-blocking down_trylock in canonical lock order)
-#   3. nvidia_rc_timer_callback() 2-tick fallback on NVIDIA's existing 1 Hz timer
+#   3. nvidia_rc_timer_callback() 1 Hz safety-net fallback
 #
-# Mid-RC-recovery guard:
-#   Tracks active RM calls per device (gs_rm_active_calls[64]) and on
-#   /dev/nvidiactl (gs_ctl_rm_active_calls), plus a 3-second quiet window
-#   (gs_last_rc_jiffies / gs_ctl_last_rc_jiffies) after any >100 ms RM call or
-#   NV_FLAG_IN_RECOVERY event. Every clear path checks both BEFORE and AFTER
-#   the 500-600 us confirmation sleep so a 1.3-1.8 s GR0 RESET_CHANNEL / RC
-#   recovery can never be prematurely un-gated.
-#
-# Fast path: zero MMIO reads when no SR-IOV VFs exist (non-GPL nv_pci_has_vfs),
-# zero sleeps when bit 0 is clear. Includes 7.0.14-16-pve compile fixes:
-# parenthesized (NV_STATE_PTR(nvl))->gpu_id and non-GPL nv_pci_has_vfs().
+# Non-blocking confirmation & genuine-RC-only guard:
+#   - Never blocks or sleeps inside nvidia_isr_common_bh() (msix_bh_mutex) or
+#     nvidia_ioctl() (nv_system_pm_lock); confirmation runs asynchronously on
+#     a deduplicated per-GPU delayed_work (usleep_range 500-600 us > 60-180 us
+#     legitimate RM channel teardown).
+#   - Never uses a global /dev/nvidiactl active-call counter or wall-clock
+#     ioctl latency heuristic (which would deadlock under host desktop + vGPU
+#     /dev/nvidiactl contention).
+#   - Checks hardware NV_RUNLIST_PREEMPT[21:20] (TSG/RUNLIST_PREEMPT_PENDING,
+#     at runlistPriBase + 0x98 on Ampere/Ada, + 0x14 on Blackwell) so active
+#     hardware preemptions are never un-gated, and arms a per-GPU 3 s RC-quiet
+#     window ONLY on genuine per-GPU recovery signals (NV_FLAG_IN_RECOVERY or
+#     rm_run_rc_callback != NV_OK).
+#   - Fast path: zero BAR0 MMIO reads when sriov_numvfs == 0 (checked via
+#     non-GPL PCIe SR-IOV config space cached at 1 Hz), zero work queued when
+#     bit 0 is clear.
 --- a/nvidia/nv.c
 +++ b/nvidia/nv.c
-@@ -229,6 +229,11 @@
+@@ -229,6 +229,10 @@
  
  static irqreturn_t   nvidia_isr_common_bh   (void *);
  static void          nvidia_isr_bh_unlocked (void *);
-+static NV_STATUS     nv_gs_rm_ioctl_guarded (nvidia_stack_t *, nv_state_t *, nv_linux_state_t *, nv_file_private_t *, NvU32, void *, NvU32);
-+static void          nv_gs_rm_isr_bh_guarded(nvidia_stack_t *, nv_state_t *, nv_linux_state_t *);
-+static NV_STATUS     nv_gs_rm_run_rc_callback_guarded(nvidia_stack_t *, nv_state_t *, nv_linux_state_t *);
++static void          nv_gs_sched_exit(void);
 +static void          nv_clear_runlist_sched_disable(nv_linux_state_t *);
 +static void          nv_clear_runlist_sched_disable_ctl(void);
++static void          nv_clear_runlist_sched_disable_rc(nv_linux_state_t *);
  static int           nvidia_ctl_open        (struct inode *, struct file *);
  static int           nvidia_ctl_close       (struct inode *, struct file *);
  
-@@ -2919,6 +2924,10 @@
+@@ -975,6 +979,8 @@
+ 
+     nv_drivers_exit();
+ 
++    nv_gs_sched_exit();
++
+     nv_module_exit(sp);
+ 
+     nv_caps_imex_exit();
+@@ -2919,6 +2925,10 @@
          default:
--            rmStatus = rm_ioctl(sp, nv, &nvlfp->nvfp, arg_cmd, arg_copy, arg_size);
-+            rmStatus = nv_gs_rm_ioctl_guarded(sp, nv, nvl, &nvlfp->nvfp, arg_cmd, arg_copy, arg_size);
+             rmStatus = rm_ioctl(sp, nv, &nvlfp->nvfp, arg_cmd, arg_copy, arg_size);
              status = ((rmStatus == NV_OK) ? 0 : -EINVAL);
 +            if (NV_IS_CTL_DEVICE(nv))
 +                nv_clear_runlist_sched_disable_ctl();
@@ -47,20 +60,47 @@
              break;
      }
  
-@@ -3134,6 +3143,359 @@
+@@ -3134,6 +3144,562 @@
      return ret;
  }
  
-+#define GS_RM_DEV_SLOTS    64U
-+#define GS_RM_LONG_CALL_MS 100U
-+#define GS_RM_RC_QUIET_MS  3000U
++#define GS_RM_DEV_SLOTS            64U
++#define GS_RM_RC_QUIET_MS          3000U
++#define GS_PTOP_DEVICE_INFO_CFG    0x000224fcU
++#define GS_PTOP_DEVICE_INFO2_BASE  0x00022800U
++#define GS_PTOP_MAX_ROWS_CAP       512U
++#define GS_RUNLIST_PREEMPT_PENDING 0x00300000U /* bits 21:20 TSG/RL pending */
 +
-+static atomic_t      gs_rm_active_calls[GS_RM_DEV_SLOTS];
-+static atomic_t      gs_ctl_rm_active_calls = ATOMIC_INIT(0);
-+static unsigned long gs_last_rc_jiffies[GS_RM_DEV_SLOTS];
-+static unsigned long gs_ctl_last_rc_jiffies;
-+static DECLARE_BITMAP(gs_rc_seen_mask, GS_RM_DEV_SLOTS);
-+static atomic_t      gs_ctl_rc_seen = ATOMIC_INIT(0);
++typedef struct {
++    struct delayed_work clear_work;
++    atomic_t            clear_in_flight;
++    NvU32               target_gpu_id;
++
++    /* Cached per-GPU GR0 runlist offsets from NV_PTOP_DEVICE_INFO2 */
++    NvU32               ptop_gpu_id;
++    NvU32               sched_off;
++    NvU32               preempt_off;
++    NvU8                ptop_valid;
++
++    /* Cached per-GPU non-GPL PCIe SR-IOV active-VF check (refreshed 1 Hz) */
++    NvU32               sriov_gpu_id;
++    NvU16               sriov_cap_pos;
++    NvU8                sriov_cap_valid;
++    NvU8                has_vfs;
++    NvU8                vf_check_valid;
++    unsigned long       vf_next_check;
++
++    /* Genuine per-GPU RC recovery quiet window (never wall-clock latency) */
++    unsigned long       rc_quiet_until;
++    NvU8                rc_quiet_armed;
++} nv_gs_sched_slot_t;
++
++static nv_gs_sched_slot_t gs_sched_slots[GS_RM_DEV_SLOTS];
++static DEFINE_SPINLOCK(gs_sched_init_lock);
++static int gs_sched_inited;
++static int gs_sched_exiting;
++
++static void gs_sched_clear_work_fn(struct work_struct *work);
 +
 +static inline unsigned int
 +nv_rm_slot_idx(nv_linux_state_t *nvl)
@@ -68,147 +108,71 @@
 +    return (unsigned int)nvl->minor_num % GS_RM_DEV_SLOTS;
 +}
 +
-+static inline void
-+nv_rm_mark_rc_quiet_dev(unsigned int idx)
++static void
++nv_gs_sched_ensure_init(void)
 +{
-+    WRITE_ONCE(gs_last_rc_jiffies[idx], jiffies);
-+    smp_wmb();
-+    set_bit(idx, gs_rc_seen_mask);
-+}
++    unsigned long flags;
++    unsigned int i;
 +
-+static inline void
-+nv_rm_mark_rc_quiet_ctl(void)
-+{
-+    WRITE_ONCE(gs_ctl_last_rc_jiffies, jiffies);
-+    smp_wmb();
-+    atomic_set(&gs_ctl_rc_seen, 1);
-+}
++    if (likely(READ_ONCE(gs_sched_inited)))
++        return;
 +
-+static inline NvBool
-+nv_rm_ctl_in_rc_quiet(void)
-+{
-+    if (!atomic_read(&gs_ctl_rc_seen))
-+        return NV_FALSE;
-+    smp_rmb();
-+    return time_before(jiffies,
-+                       READ_ONCE(gs_ctl_last_rc_jiffies) +
-+                       msecs_to_jiffies(GS_RM_RC_QUIET_MS))
-+               ? NV_TRUE : NV_FALSE;
-+}
-+
-+static inline NvBool
-+nv_rm_busy_or_quiet(nv_linux_state_t *nvl)
-+{
-+    unsigned int idx = nv_rm_slot_idx(nvl);
-+
-+    if (atomic_read(&gs_rm_active_calls[idx]) != 0)
-+        return NV_TRUE;
-+    if (atomic_read(&gs_ctl_rm_active_calls) != 0)
-+        return NV_TRUE;
-+    if (test_bit(idx, gs_rc_seen_mask))
++    spin_lock_irqsave(&gs_sched_init_lock, flags);
++    if (!gs_sched_inited && !gs_sched_exiting)
 +    {
-+        smp_rmb();
-+        if (time_before(jiffies,
-+                        READ_ONCE(gs_last_rc_jiffies[idx]) +
-+                        msecs_to_jiffies(GS_RM_RC_QUIET_MS)))
-+            return NV_TRUE;
++        for (i = 0; i < GS_RM_DEV_SLOTS; i++)
++        {
++            INIT_DELAYED_WORK(&gs_sched_slots[i].clear_work,
++                              gs_sched_clear_work_fn);
++            atomic_set(&gs_sched_slots[i].clear_in_flight, 0);
++        }
++        smp_wmb();
++        WRITE_ONCE(gs_sched_inited, 1);
 +    }
-+    return nv_rm_ctl_in_rc_quiet();
-+}
-+
-+static NV_STATUS
-+nv_gs_rm_ioctl_guarded(
-+    nvidia_stack_t *sp,
-+    nv_state_t *nv,
-+    nv_linux_state_t *nvl,
-+    nv_file_private_t *nvfp,
-+    NvU32 cmd,
-+    void *data,
-+    NvU32 dataSize
-+)
-+{
-+    unsigned long t0 = jiffies;
-+    NvBool is_ctl = NV_IS_CTL_DEVICE(nv);
-+    unsigned int idx = is_ctl ? 0U : nv_rm_slot_idx(nvl);
-+    NV_STATUS rmStatus;
-+
-+    if (is_ctl)
-+        atomic_inc(&gs_ctl_rm_active_calls);
-+    else
-+        atomic_inc(&gs_rm_active_calls[idx]);
-+
-+    rmStatus = rm_ioctl(sp, nv, nvfp, cmd, data, dataSize);
-+
-+    if (time_after(jiffies, t0 + msecs_to_jiffies(GS_RM_LONG_CALL_MS)) ||
-+        (!is_ctl && (nv->flags & NV_FLAG_IN_RECOVERY)))
-+    {
-+        if (is_ctl)
-+            nv_rm_mark_rc_quiet_ctl();
-+        else
-+            nv_rm_mark_rc_quiet_dev(idx);
-+    }
-+
-+    if (is_ctl)
-+        atomic_dec(&gs_ctl_rm_active_calls);
-+    else
-+        atomic_dec(&gs_rm_active_calls[idx]);
-+
-+    return rmStatus;
++    spin_unlock_irqrestore(&gs_sched_init_lock, flags);
 +}
 +
 +static void
-+nv_gs_rm_isr_bh_guarded(
-+    nvidia_stack_t *sp,
-+    nv_state_t *nv,
-+    nv_linux_state_t *nvl
-+)
++nv_gs_sched_exit(void)
 +{
-+    unsigned int idx = nv_rm_slot_idx(nvl);
-+    unsigned long t0 = jiffies;
++    unsigned long flags;
++    unsigned int i;
++    int was_inited;
 +
-+    atomic_inc(&gs_rm_active_calls[idx]);
-+    rm_isr_bh(sp, nv);
-+    if (time_after(jiffies, t0 + msecs_to_jiffies(GS_RM_LONG_CALL_MS)) ||
-+        (nv->flags & NV_FLAG_IN_RECOVERY))
++    spin_lock_irqsave(&gs_sched_init_lock, flags);
++    WRITE_ONCE(gs_sched_exiting, 1);
++    was_inited = gs_sched_inited;
++    spin_unlock_irqrestore(&gs_sched_init_lock, flags);
++
++    if (was_inited)
 +    {
-+        nv_rm_mark_rc_quiet_dev(idx);
++        for (i = 0; i < GS_RM_DEV_SLOTS; i++)
++        {
++            cancel_delayed_work_sync(&gs_sched_slots[i].clear_work);
++            atomic_set(&gs_sched_slots[i].clear_in_flight, 0);
++        }
 +    }
-+    atomic_dec(&gs_rm_active_calls[idx]);
 +}
 +
-+static NV_STATUS
-+nv_gs_rm_run_rc_callback_guarded(
-+    nvidia_stack_t *sp,
-+    nv_state_t *nv,
-+    nv_linux_state_t *nvl
-+)
++static inline void
++nv_rm_mark_rc_quiet_slot(nv_gs_sched_slot_t *slot)
 +{
-+    unsigned int idx = nv_rm_slot_idx(nvl);
-+    unsigned long t0 = jiffies;
-+    NV_STATUS status;
-+
-+    atomic_inc(&gs_rm_active_calls[idx]);
-+    status = rm_run_rc_callback(sp, nv);
-+    if (time_after(jiffies, t0 + msecs_to_jiffies(GS_RM_LONG_CALL_MS)) ||
-+        (nv->flags & NV_FLAG_IN_RECOVERY) ||
-+        (status != NV_OK))
-+    {
-+        nv_rm_mark_rc_quiet_dev(idx);
-+    }
-+    atomic_dec(&gs_rm_active_calls[idx]);
-+
-+    return status;
++    WRITE_ONCE(slot->rc_quiet_until,
++               jiffies + msecs_to_jiffies(GS_RM_RC_QUIET_MS));
++    smp_wmb();
++    WRITE_ONCE(slot->rc_quiet_armed, 1);
 +}
 +
 +static inline NvBool
-+nv_pci_has_vfs(struct pci_dev *pdev)
++nv_rm_slot_in_rc_quiet(nv_gs_sched_slot_t *slot)
 +{
-+#if defined(CONFIG_PCI_IOV)
-+    return (pdev != NULL) && (pdev->sriov != NULL) && (pdev->is_physfn != 0);
-+#else
-+    (void)pdev;
++    if (!READ_ONCE(slot->rc_quiet_armed))
++        return NV_FALSE;
++    smp_rmb();
++    if (time_before(jiffies, READ_ONCE(slot->rc_quiet_until)))
++        return NV_TRUE;
++    WRITE_ONCE(slot->rc_quiet_armed, 0);
 +    return NV_FALSE;
-+#endif
 +}
 +
 +static inline NvBool
@@ -219,74 +183,376 @@
 +           ((v & 0xffff0000U) == 0xbad00000U);
 +}
 +
-+static inline NvU8 __iomem *
-+nv_sched_disable_reg(nv_linux_state_t *nvl)
++#if defined(NV_PCI_SRIOV_SUPPORT) && defined(CONFIG_PCI_IOV)
++static NvU16
++nv_gs_find_sriov_cap(struct pci_dev *pdev)
++{
++    int pos = PCI_CFG_SPACE_SIZE;
++    int ttl = 48;
++    u32 header = 0;
++
++    while (ttl-- > 0 && pos >= PCI_CFG_SPACE_SIZE &&
++           pos < PCI_CFG_SPACE_EXP_SIZE && (pos & 3) == 0)
++    {
++        int next;
++
++        if (pci_read_config_dword(pdev, pos, &header) != 0)
++            return 0U;
++        if (header == 0U || header == 0xffffffffU)
++            return 0U;
++        if (PCI_EXT_CAP_ID(header) == PCI_EXT_CAP_ID_SRIOV)
++            return (NvU16)pos;
++        next = PCI_EXT_CAP_NEXT(header);
++        if (next == 0 || next == pos)
++            return 0U;
++        pos = next;
++    }
++    return 0U;
++}
++#endif
++
++static NvBool
++nv_pci_has_active_vfs(nv_linux_state_t *nvl, nv_gs_sched_slot_t *slot)
++{
++#if defined(NV_PCI_SRIOV_SUPPORT) && defined(CONFIG_PCI_IOV)
++    struct pci_dev *pdev = nvl->pci_dev;
++    NvU32 gpu_id;
++    NvU16 cap_pos;
++    u16 ctrl = 0, num_vf = 0;
++    NvU8 active = 0;
++
++    if (!pdev || !pdev->is_physfn || pdev->current_state != PCI_D0)
++        return NV_FALSE;
++
++    gpu_id = (NV_STATE_PTR(nvl))->gpu_id;
++    if (READ_ONCE(slot->sriov_cap_valid) &&
++        READ_ONCE(slot->sriov_gpu_id) == gpu_id &&
++        READ_ONCE(slot->vf_check_valid) &&
++        time_before(jiffies, READ_ONCE(slot->vf_next_check)))
++    {
++        return READ_ONCE(slot->has_vfs) ? NV_TRUE : NV_FALSE;
++    }
++
++    if (READ_ONCE(slot->sriov_cap_valid) &&
++        READ_ONCE(slot->sriov_gpu_id) == gpu_id)
++    {
++        smp_rmb();
++        cap_pos = READ_ONCE(slot->sriov_cap_pos);
++    }
++    else
++    {
++        cap_pos = nv_gs_find_sriov_cap(pdev);
++        WRITE_ONCE(slot->sriov_cap_pos, cap_pos);
++        WRITE_ONCE(slot->sriov_gpu_id, gpu_id);
++        smp_wmb();
++        WRITE_ONCE(slot->sriov_cap_valid, 1);
++    }
++
++    if (cap_pos != 0U &&
++        pci_read_config_word(pdev, cap_pos + PCI_SRIOV_CTRL, &ctrl) == 0 &&
++        pci_read_config_word(pdev, cap_pos + PCI_SRIOV_NUM_VF, &num_vf) == 0)
++    {
++        if (ctrl != 0xffffU && num_vf != 0xffffU &&
++            (ctrl & PCI_SRIOV_CTRL_VFE) != 0U && num_vf > 0U)
++            active = 1;
++    }
++
++    WRITE_ONCE(slot->has_vfs, active);
++    WRITE_ONCE(slot->vf_next_check, jiffies + HZ);
++    smp_wmb();
++    WRITE_ONCE(slot->vf_check_valid, 1);
++    return active ? NV_TRUE : NV_FALSE;
++#else
++    (void)nvl;
++    (void)slot;
++    return NV_FALSE;
++#endif
++}
++
++#if defined(NV_PCI_SRIOV_SUPPORT)
++static NvU32
++nv_gs_ptop_gr0_runlist_base(NvU8 __iomem *bar0, NvU64 bar0_size)
++{
++    NvU32 cfg, num_rows = 353U;
++    NvU32 i = 0U;
++
++    if (bar0_size < (NvU64)GS_PTOP_DEVICE_INFO2_BASE + 4ULL)
++        return 0U;
++
++    cfg = readl(bar0 + GS_PTOP_DEVICE_INFO_CFG);
++    if (!nv_mmio_val_bad(cfg) && (cfg & 0xfU) == 2U)
++    {
++        NvU32 cfg_rows = (cfg >> 20) & 0xfffU;
++        if (cfg_rows > 0U && cfg_rows <= GS_PTOP_MAX_ROWS_CAP)
++            num_rows = cfg_rows;
++    }
++
++    if ((NvU64)GS_PTOP_DEVICE_INFO2_BASE + (NvU64)num_rows * 4ULL > bar0_size)
++        return 0U;
++
++    while (i < num_rows)
++    {
++        NvU32 r0 = readl(bar0 + GS_PTOP_DEVICE_INFO2_BASE + i * 4U);
++        NvU32 rows[3];
++        NvU32 cur;
++        unsigned int n;
++
++        if (nv_mmio_val_bad(r0))
++            return 0U;
++        if (r0 == 0U)
++        {
++            i++;
++            continue;
++        }
++
++        rows[0] = r0;
++        rows[1] = 0U;
++        rows[2] = 0U;
++        cur = r0;
++        n = 1U;
++        i++;
++
++        while ((cur & 0x80000000U) != 0U && i < num_rows)
++        {
++            cur = readl(bar0 + GS_PTOP_DEVICE_INFO2_BASE + i * 4U);
++            i++;
++            if (nv_mmio_val_bad(cur))
++                return 0U;
++            if (n < 3U)
++                rows[n] = cur;
++            n++;
++        }
++
++        if (n >= 3U)
++        {
++            NvU32 type_enum = (rows[0] >> 24) & 0x7fU;
++            NvU32 inst_id   = (rows[0] >> 16) & 0xffU;
++            NvU32 is_engine = (rows[1] >> 30) & 0x1U;
++            NvU32 rl_base   = rows[2] & 0x03fffc00U;
++
++            if (type_enum == 0U && inst_id == 0U &&
++                is_engine == 1U && rl_base != 0U)
++            {
++                return rl_base;
++            }
++        }
++    }
++    return 0U;
++}
++#endif
++
++static NvBool
++nv_sched_disable_regs(
++    nv_linux_state_t *nvl,
++    nv_gs_sched_slot_t *slot,
++    NvU8 __iomem **out_sched_reg,
++    NvU8 __iomem **out_preempt_reg
++)
 +{
 +#if defined(NV_PCI_SRIOV_SUPPORT)
 +    nv_state_t *nv = NV_STATE_PTR(nvl);
 +    NvU8 __iomem *bar0;
-+    NvU32 boot0, arch, off;
++    NvU32 gpu_id, sched_off = 0U, preempt_off = 0U;
 +
-+    if (!nv_pci_has_vfs(nvl->pci_dev))
-+        return NULL;
++    if (!nv_pci_has_active_vfs(nvl, slot))
++        return NV_FALSE;
 +    if (nvl->pci_dev->current_state != PCI_D0)
-+        return NULL;
++        return NV_FALSE;
 +    if (nv_check_gpu_state(nv) != NV_OK)
-+        return NULL;
++        return NV_FALSE;
++    if (nv->flags & NV_FLAG_IN_RECOVERY)
++    {
++        nv_rm_mark_rc_quiet_slot(slot);
++        return NV_FALSE;
++    }
 +    if (nv->flags & (NV_FLAG_CONTROL | NV_FLAG_SOC_DISPLAY |
-+                     NV_FLAG_SUSPENDED | NV_FLAG_IN_RECOVERY))
-+        return NULL;
-+    if (!nv->regs || !nv->regs->map || nv->regs->size < 0x00d00014ULL)
-+        return NULL;
++                     NV_FLAG_SUSPENDED))
++        return NV_FALSE;
++    if (!nv->regs || !nv->regs->map)
++        return NV_FALSE;
 +
 +    bar0 = (NvU8 __iomem *)nv->regs->map;
-+    boot0 = readl(bar0);
-+    if (nv_mmio_val_bad(boot0))
-+        return NULL;
++    gpu_id = nv->gpu_id;
 +
-+    arch = (((boot0 >> 8) & 1U) << 5) | ((boot0 >> 24) & 0x1fU);
-+    if (arch == 0x17U || arch == 0x19U)
-+        off = 0x00c00094U;
-+    else if (arch == 0x1bU)
-+        off = 0x00d00010U;
++    if (READ_ONCE(slot->ptop_valid) && READ_ONCE(slot->ptop_gpu_id) == gpu_id)
++    {
++        smp_rmb();
++        sched_off = READ_ONCE(slot->sched_off);
++        preempt_off = READ_ONCE(slot->preempt_off);
++    }
 +    else
-+        return NULL;
++    {
++        NvU32 boot0, arch, rl_base;
 +
-+    return bar0 + off;
++        if (nv->regs->size < 4ULL)
++            return NV_FALSE;
++        boot0 = readl(bar0);
++        if (nv_mmio_val_bad(boot0))
++            return NV_FALSE;
++
++        arch = (((boot0 >> 8) & 1U) << 5) | ((boot0 >> 24) & 0x1fU);
++        if (arch == 0x17U || arch == 0x19U)
++        {
++            rl_base = nv_gs_ptop_gr0_runlist_base(bar0, nv->regs->size);
++            if (rl_base == 0U)
++                rl_base = 0x00c00000U;
++            sched_off = rl_base + 0x94U;
++            preempt_off = rl_base + 0x98U;
++        }
++        else if (arch == 0x1bU)
++        {
++            rl_base = nv_gs_ptop_gr0_runlist_base(bar0, nv->regs->size);
++            if (rl_base == 0U)
++                rl_base = 0x00d00000U;
++            sched_off = rl_base + 0x10U;
++            preempt_off = rl_base + 0x14U;
++        }
++
++        WRITE_ONCE(slot->sched_off, sched_off);
++        WRITE_ONCE(slot->preempt_off, preempt_off);
++        WRITE_ONCE(slot->ptop_gpu_id, gpu_id);
++        smp_wmb();
++        WRITE_ONCE(slot->ptop_valid, 1);
++    }
++
++    if (sched_off == 0U || preempt_off == 0U)
++        return NV_FALSE;
++    if ((NvU64)sched_off + 4ULL > nv->regs->size ||
++        (NvU64)preempt_off + 4ULL > nv->regs->size)
++        return NV_FALSE;
++
++    *out_sched_reg = bar0 + sched_off;
++    *out_preempt_reg = bar0 + preempt_off;
++    return NV_TRUE;
 +#else
 +    (void)nvl;
-+    return NULL;
++    (void)slot;
++    (void)out_sched_reg;
++    (void)out_preempt_reg;
++    return NV_FALSE;
++#endif
++}
++
++static inline NvBool
++nv_sched_disable_is_latched(
++    nv_linux_state_t *nvl,
++    nv_gs_sched_slot_t *slot,
++    NvU8 __iomem **out_sched_reg,
++    NvU32 *out_sched_val
++)
++{
++    NvU8 __iomem *sched_reg = NULL;
++    NvU8 __iomem *preempt_reg = NULL;
++    NvU32 v, p;
++
++    if (nv_rm_slot_in_rc_quiet(slot))
++        return NV_FALSE;
++    if (!nv_sched_disable_regs(nvl, slot, &sched_reg, &preempt_reg))
++        return NV_FALSE;
++
++    v = readl(sched_reg);
++    if (nv_mmio_val_bad(v) || !(v & 1U))
++        return NV_FALSE;
++
++    /* Respect genuine in-flight hardware TSG/runlist preemptions on GR0. */
++    p = readl(preempt_reg);
++    if (nv_mmio_val_bad(p) || (p & GS_RUNLIST_PREEMPT_PENDING) != 0U)
++        return NV_FALSE;
++
++    if (out_sched_reg)
++        *out_sched_reg = sched_reg;
++    if (out_sched_val)
++        *out_sched_val = v;
++    return NV_TRUE;
++}
++
++static void
++nv_gs_sched_queue_clear(nv_gs_sched_slot_t *slot, NvU32 gpu_id)
++{
++    if (READ_ONCE(gs_sched_exiting))
++        return;
++    nv_gs_sched_ensure_init();
++    if (READ_ONCE(gs_sched_exiting))
++        return;
++    if (atomic_cmpxchg(&slot->clear_in_flight, 0, 1) != 0)
++        return;
++
++    WRITE_ONCE(slot->target_gpu_id, gpu_id);
++    smp_wmb();
++    if (!schedule_delayed_work(&slot->clear_work, 0))
++        atomic_set(&slot->clear_in_flight, 0);
++}
++
++static void
++gs_sched_clear_work_fn(struct work_struct *work)
++{
++#if defined(NV_PCI_SRIOV_SUPPORT)
++    nv_gs_sched_slot_t *slot = container_of(work, nv_gs_sched_slot_t,
++                                            clear_work.work);
++    NvU32 target_gpu_id;
++    unsigned int attempt;
++
++    smp_rmb();
++    target_gpu_id = READ_ONCE(slot->target_gpu_id);
++
++    /* Confirm past legitimate 60-180 us RM channel teardown sequences with
++     * zero RM/IRQ/PM locks held. */
++    usleep_range(500, 600);
++
++    for (attempt = 0U; attempt < 3U; attempt++)
++    {
++        nv_linux_state_t *nvl;
++        NvBool locked_dev = NV_FALSE;
++        NvBool found = NV_FALSE;
++
++        if (READ_ONCE(gs_sched_exiting))
++            break;
++        if (down_trylock(&nv_linux_devices_lock) != 0)
++        {
++            usleep_range(200, 300);
++            continue;
++        }
++
++        for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++        {
++            if ((NV_STATE_PTR(nvl))->gpu_id != target_gpu_id)
++                continue;
++            found = NV_TRUE;
++            if (down_trylock(&nvl->ldata_lock) == 0)
++            {
++                NvU8 __iomem *sched_reg = NULL;
++                NvU32 v = 0U;
++
++                locked_dev = NV_TRUE;
++                if (nv_sched_disable_is_latched(nvl, slot, &sched_reg, &v))
++                    writel(v & ~1U, sched_reg);
++                up(&nvl->ldata_lock);
++            }
++            break;
++        }
++        UNLOCK_NV_LINUX_DEVICES();
++
++        if (!found || locked_dev)
++            break;
++        usleep_range(200, 300);
++    }
++
++    atomic_set(&slot->clear_in_flight, 0);
++#else
++    (void)work;
 +#endif
 +}
 +
 +static void
 +nv_clear_runlist_sched_disable(nv_linux_state_t *nvl)
 +{
-+    NvU8 __iomem *reg;
-+    NvU32 v;
++    nv_gs_sched_slot_t *slot = &gs_sched_slots[nv_rm_slot_idx(nvl)];
 +
-+    if (nv_rm_busy_or_quiet(nvl))
++    if (atomic_read(&slot->clear_in_flight) != 0)
 +        return;
-+
-+    reg = nv_sched_disable_reg(nvl);
-+    if (!reg)
++    if (!nv_sched_disable_is_latched(nvl, slot, NULL, NULL))
 +        return;
-+    v = readl(reg);
-+    if (nv_mmio_val_bad(v) || !(v & 1U))
-+        return;
-+
-+    /* Confirm past legitimate 60-180 us RM channel teardown sequences. */
-+    usleep_range(500, 600);
-+
-+    if (nv_rm_busy_or_quiet(nvl))
-+        return;
-+
-+    reg = nv_sched_disable_reg(nvl);
-+    if (!reg)
-+        return;
-+    v = readl(reg);
-+    if (!nv_mmio_val_bad(v) && (v & 1U))
-+        writel(v & ~1U, reg);
++    nv_gs_sched_queue_clear(slot, (NV_STATE_PTR(nvl))->gpu_id);
 +}
 +
 +static void
@@ -294,79 +560,37 @@
 +{
 +#if defined(NV_PCI_SRIOV_SUPPORT)
 +    nv_linux_state_t *nvl;
-+    NvU32 stuck_ids[NV_MAX_DEVICES];
-+    unsigned int i, n_stuck = 0;
-+
-+    if (atomic_read(&gs_ctl_rm_active_calls) != 0)
-+        return;
-+    if (nv_rm_ctl_in_rc_quiet())
-+        return;
++    nv_gs_sched_slot_t *queue_slots[NV_MAX_DEVICES];
++    NvU32 queue_ids[NV_MAX_DEVICES];
++    unsigned int i, n_queue = 0U;
 +
 +    if (down_trylock(&nv_linux_devices_lock) != 0)
 +        return;
 +    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
 +    {
-+        NvU8 __iomem *reg;
-+        NvU32 v;
++        nv_gs_sched_slot_t *slot = &gs_sched_slots[nv_rm_slot_idx(nvl)];
 +
-+        if (!nv_pci_has_vfs(nvl->pci_dev))
++        if (atomic_read(&slot->clear_in_flight) != 0)
 +            continue;
-+        if (nv_rm_busy_or_quiet(nvl))
++        if (!nv_pci_has_active_vfs(nvl, slot))
++            continue;
++        if (nv_rm_slot_in_rc_quiet(slot))
 +            continue;
 +        if (down_trylock(&nvl->ldata_lock) != 0)
 +            continue;
-+        reg = nv_sched_disable_reg(nvl);
-+        if (reg)
++        if (nv_sched_disable_is_latched(nvl, slot, NULL, NULL) &&
++            n_queue < NV_MAX_DEVICES)
 +        {
-+            v = readl(reg);
-+            if (!nv_mmio_val_bad(v) && (v & 1U) && n_stuck < NV_MAX_DEVICES)
-+                stuck_ids[n_stuck++] = (NV_STATE_PTR(nvl))->gpu_id;
++            queue_slots[n_queue] = slot;
++            queue_ids[n_queue] = (NV_STATE_PTR(nvl))->gpu_id;
++            n_queue++;
 +        }
 +        up(&nvl->ldata_lock);
 +    }
 +    UNLOCK_NV_LINUX_DEVICES();
 +
-+    if (!n_stuck)
-+        return;
-+
-+    usleep_range(500, 600);
-+
-+    if (atomic_read(&gs_ctl_rm_active_calls) != 0)
-+        return;
-+    if (nv_rm_ctl_in_rc_quiet())
-+        return;
-+
-+    if (down_trylock(&nv_linux_devices_lock) != 0)
-+        return;
-+    for (i = 0; i < n_stuck; i++)
-+    {
-+        for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
-+        {
-+            NvU8 __iomem *reg;
-+            NvU32 v;
-+
-+            if ((NV_STATE_PTR(nvl))->gpu_id != stuck_ids[i])
-+                continue;
-+            if (nv_rm_busy_or_quiet(nvl))
-+                break;
-+            if (down_trylock(&nvl->ldata_lock) == 0)
-+            {
-+                if (!nv_rm_busy_or_quiet(nvl))
-+                {
-+                    reg = nv_sched_disable_reg(nvl);
-+                    if (reg)
-+                    {
-+                        v = readl(reg);
-+                        if (!nv_mmio_val_bad(v) && (v & 1U))
-+                            writel(v & ~1U, reg);
-+                    }
-+                }
-+                up(&nvl->ldata_lock);
-+            }
-+            break;
-+        }
-+    }
-+    UNLOCK_NV_LINUX_DEVICES();
++    for (i = 0U; i < n_queue; i++)
++        nv_gs_sched_queue_clear(queue_slots[i], queue_ids[i]);
 +#endif
 +}
 +
@@ -374,54 +598,49 @@
 +nv_clear_runlist_sched_disable_rc(nv_linux_state_t *nvl)
 +{
 +    static unsigned long rc_stuck_mask;
-+    NvU8 __iomem *reg;
-+    NvU32 v;
++    nv_gs_sched_slot_t *slot = &gs_sched_slots[nv_rm_slot_idx(nvl)];
++    NvU8 __iomem *sched_reg = NULL;
++    NvU32 v = 0U;
 +
 +    if (nvl->minor_num >= BITS_PER_LONG)
 +        return;
-+    if (nv_rm_busy_or_quiet(nvl))
-+    {
-+        clear_bit(nvl->minor_num, &rc_stuck_mask);
-+        return;
-+    }
-+    reg = nv_sched_disable_reg(nvl);
-+    if (!reg)
-+    {
-+        clear_bit(nvl->minor_num, &rc_stuck_mask);
-+        return;
-+    }
-+    v = readl(reg);
-+    if (nv_mmio_val_bad(v) || !(v & 1U))
++    if (!nv_sched_disable_is_latched(nvl, slot, &sched_reg, &v))
 +    {
 +        clear_bit(nvl->minor_num, &rc_stuck_mask);
 +        return;
 +    }
 +    if (test_and_set_bit(nvl->minor_num, &rc_stuck_mask))
 +    {
-+        if (!nv_rm_busy_or_quiet(nvl))
-+            writel(v & ~1U, reg);
++        writel(v & ~1U, sched_reg);
 +        clear_bit(nvl->minor_num, &rc_stuck_mask);
++    }
++    else
++    {
++        nv_gs_sched_queue_clear(slot, (NV_STATE_PTR(nvl))->gpu_id);
 +    }
 +}
 +
  static irqreturn_t
  nvidia_isr_common_bh(
      void *data
-@@ -3152,6 +3514,7 @@
+@@ -3152,6 +3718,7 @@
      else
      {
--        rm_isr_bh(sp, nv);
-+        nv_gs_rm_isr_bh_guarded(sp, nv, nvl);
+         rm_isr_bh(sp, nv);
 +        nv_clear_runlist_sched_disable(nvl);
      }
  
      return IRQ_HANDLED;
-@@ -3215,6 +3578,7 @@
- 
--    if (rm_run_rc_callback(sp, nv) == NV_OK)
-+    if (nv_gs_rm_run_rc_callback_guarded(sp, nv, nvl) == NV_OK)
+@@ -3216,7 +3783,12 @@
+     if (rm_run_rc_callback(sp, nv) == NV_OK)
      {
 +        nv_clear_runlist_sched_disable_rc(nvl);
          // set another timeout 1 sec in the future:
          mod_timer(&nvl->rc_timer.kernel_timer, jiffies + HZ);
      }
++    else
++    {
++        nv_rm_mark_rc_quiet_slot(&gs_sched_slots[nv_rm_slot_idx(nvl)]);
++    }
+ }
+ 

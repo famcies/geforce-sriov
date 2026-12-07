@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: MIT
-# geforce-sriov @VERSION@: watch Proxmox VMs to preserve VF parameters (VF-BAR1 override_bar1_size=1
-# and frame-rate cap frame_rate_limiter=0). Runs geforce-sriov-retype.service when Proxmox starts or stops a VM.
-# Proxmox keeps a VM's files (pid, monitor sockets, the cleanup flag) in /run/qemu-server and removes its PCI reservation and the
-# cleanup flag last, after it has written type 0 to the VM's VFs. systemd watches the directory with inotify, so this costs nothing
-# while no VM starts or stops. Installed whenever any selected GPU needs VF params (VF-BAR1 ReBAR override_bar1_size=1 or
-# frame-rate cap off via frame_rate_cap.ADDRESS=off); activation starts it.
+# geforce-sriov @VERSION@: watch Proxmox and libvirt VMs to preserve VF types and parameters
+# (VF-BAR1 override_bar1_size=1 and frame-rate cap frame_rate_limiter=0). Runs
+# geforce-sriov-retype.service when Proxmox or libvirt starts or stops a VM.
+# systemd watches /run/qemu-server and /run/libvirt/qemu with inotify, costing nothing while
+# no VM starts or stops. Installed whenever any selected GPU has explicit VF types configured;
+# activation starts it.
 [Unit]
-Description=geforce-sriov: watch Proxmox VMs to preserve VF-BAR1 and frame-rate cap parameters
+Description=geforce-sriov: watch Proxmox and libvirt VMs to preserve VF types and parameters
 After=geforce-sriov-activate-finish.service
-ConditionPathExists=/usr/share/perl5/PVE/QemuServer.pm
+ConditionPathExists=|/usr/share/perl5/PVE/QemuServer.pm
+ConditionPathExists=|/run/libvirt/qemu
 
 [Path]
 PathChanged=/run/qemu-server
+PathChanged=/run/libvirt/qemu
 Unit=geforce-sriov-retype.service

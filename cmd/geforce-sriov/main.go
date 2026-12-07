@@ -132,11 +132,11 @@ func run(ctx context.Context, h sys.Host, patcher driver.Patcher, args []string,
 		if wantsHelp(rest) {
 			return printCommandHelp("report", stdout, stderr)
 		}
-		return status.RunReportArgs(ctx, h, version, rest, stdout, stderr)
+		return status.RunReportArgsWithStdin(ctx, h, version, rest, stdin, stdout, stderr)
 
 	case "vm":
 		cfg, _ := loadConfigOptional(h, "")
-		return vm.RunCommand(ctx, h, cfg, rest, stdout, stderr)
+		return vm.RunCommandWithStdin(ctx, h, cfg, rest, stdin, stdout, stderr)
 
 	case "patch":
 		return elfpatch.RunCLI(rest, stdout, stderr)
@@ -210,13 +210,13 @@ func printCommandHelp(cmd string, stdout, stderr io.Writer) int {
 	case "setup":
 		setup.PrintHelp(stdout)
 	case "status":
-		fmt.Fprint(stdout, `Usage: geforce-sriov status [--verbose|-v] [--windows-vm VMID] [--gpu ADDR]
+		fmt.Fprint(stdout, `Usage: geforce-sriov status [--verbose|-v] [--windows-vm ID|NAME] [--gpu ADDR]
 
 Show host driver, CPU-RM status, GPU table, active warnings, and next command.
 
 Options:
   -v, --verbose            Show build record, patch rows, D194 mechanisms, modprobe, and host checks
-  --windows-vm VMID        Query Windows guest HAGS settings via Proxmox qm guest exec (15s timeout)
+  --windows-vm ID|NAME     Query Windows guest HAGS settings via QEMU guest agent (Proxmox VMID or libvirt domain, 15s timeout)
   --gpu ADDR               Show only one GPU PCI address
 `)
 	case "check":
@@ -229,13 +229,16 @@ Options:
   --daemon-ready           Verify pre-daemon VF readiness (used by nvidia-vgpud ExecStartPre)
 `)
 	case "report":
-		fmt.Fprint(stdout, `Usage: geforce-sriov report [--out FILE] [--windows-vm VMID]
+		fmt.Fprint(stdout, `Usage: geforce-sriov report [--out FILE] [--windows-vm ID|NAME] [--probe-guests | --no-guest-probe]
 
 Generate a sanitized diagnostic report (strips IPs, MACs, UUIDs, host/user names, and license lines).
+On an interactive terminal with running vGPU VMs, asks permission before running read-only guest agent probes.
 
 Options:
   --out FILE               Write sanitized report to FILE instead of stdout
-  --windows-vm VMID        Include Windows guest HAGS status for Proxmox VMID
+  --windows-vm ID|NAME     Include Windows guest HAGS status for Proxmox VMID or libvirt domain
+  --probe-guests           Run read-only guest agent diagnostics on running vGPU VMs without prompting
+  --no-guest-probe         Skip guest agent diagnostics on running vGPU VMs without prompting
 `)
 	case "activate":
 		fmt.Fprint(stdout, `Usage: sudo geforce-sriov activate [options]
@@ -264,8 +267,8 @@ kernel is missing or changed and rebuilds it before loading nvidia.
 		fmt.Fprint(stdout, `Usage: sudo geforce-sriov retype [VF_ADDR]
        sudo geforce-sriov capkeeper
 
-With VF_ADDR: reset and restore one idle VF's vGPU type, power/control=on, and FRL.
-Without VF_ADDR: restore type and FRL on stopped Proxmox VFs (capkeeper watch).
+With VF_ADDR: reset and restore one idle VF's vGPU type, power/control=on, and vgpu_params.
+Without VF_ADDR: restore configured types and vgpu_params on stopped Proxmox/libvirt VFs (capkeeper watch).
 `)
 	case "rebuild":
 		fmt.Fprint(stdout, `Usage: sudo geforce-sriov rebuild [--all | --kernel REL] [--force] [--dry-run]

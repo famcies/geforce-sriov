@@ -60,9 +60,18 @@ stub ldconfig <<EOF
 exit 0
 EOF
 # modinfo: the nvidia module of the running kernel is there unless $t/nomod (a kernel update without dkms); its license
-# is NVIDIA's (the proprietary module) unless $t/license names another
+# is NVIDIA's (the proprietary module) unless $t/license names another; drm_display_helper is present unless $t/nodrm exists
+# (and per-kernel $t/mod/<kv>/drm-ok satisfies it after linux-modules-extra-<kv> is installed).
 stub modinfo <<EOF
 #!/bin/sh
+case "\$*" in
+*drm_display_helper*)
+	kv=''
+	if [ "\$1" = "-k" ]; then kv=\$2; fi
+	if [ -n "\$kv" ] && [ -e "$t/mod/\$kv/drm-ok" ]; then exit 0; fi
+	[ -e $t/nodrm ] && exit 1
+	exit 0 ;;
+esac
 [ -e $t/nomod ] && exit 1
 case "\$*" in *"-F license"*) if [ -e $t/license ]; then cat $t/license; else echo NVIDIA; fi ;; esac
 exit 0
@@ -94,6 +103,12 @@ for arg in "\$@"; do
 		[ -e $t/noheaders ] && [ "\$kv" = "\$GS_KERNEL" ] && continue
 		mkdir -p "$t/mod/\$kv/build"
 		: >"$t/mod/\$kv/build/Makefile" ;;
+	linux-modules-extra-*)
+		kv=\${arg#linux-modules-extra-}
+		mkdir -p "$t/mod/\$kv"
+		: >"$t/mod/\$kv/drm-ok" ;;
+	elfutils-libelf-devel)
+		: >$t/rpm-elfutils ;;
 	kernel-devel-*)
 		kv=\${arg#kernel-devel-}
 		[ -e $t/noheaders ] && [ "\$kv" = "\$GS_KERNEL" ] && continue
@@ -113,7 +128,14 @@ for arg in "\$@"; do
 		fi ;;
 	esac
 done
-: >$t/libc32
+if [ "\$#" = 0 ]; then
+	: >$t/rpm-elfutils
+	: >$t/libc32
+else
+	for arg in "\$@"; do
+		case \$arg in libc6:i386 | glibc.i686 | glibc-32bit | lib32-glibc) : >$t/libc32 ;; esac
+	done
+fi
 EOF
 stub apt-cache <<EOF
 #!/bin/sh
@@ -137,19 +159,30 @@ exit 0
 EOF
 stub dnf <<EOF
 #!/bin/sh
+if [ "\$1" = info ]; then
+	[ -e $t/dnf-no-elfutils ] && [ "\$2" = elfutils-libelf-devel ] && exit 1
+	exit 0
+fi
 echo "dnf \$*" >>$ev
 [ "\$1" = install ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub zypper <<EOF
 #!/bin/sh
+if [ "\$1" = "--non-interactive" ] && [ "\$2" = se ]; then
+	[ -e $t/zypper-no-dkms ] && [ "\$4" = dkms ] && exit 104
+	exit 0
+fi
 echo "zypper \$*" >>$ev
 [ "\$2" = install ] && sh $t/provide "\$@"
 exit 0
 EOF
 stub pacman <<EOF
 #!/bin/sh
-case \$1 in -Qoq) echo linux-lts; exit 0 ;; esac
+case \$1 in
+-Qoq) echo linux-lts; exit 0 ;;
+-Si) [ -e $t/pacman-no-multilib ] && [ "\$2" = lib32-glibc ] && exit 1; exit 0 ;;
+esac
 echo "pacman \$*" >>$ev
 [ "\$1" = -S ] && sh $t/provide "\$@"
 exit 0
@@ -167,6 +200,10 @@ exit 1
 EOF
 stub rpm <<EOF
 #!/bin/sh
+if [ "\$1" = -q ] && [ "\$2" = elfutils-libelf-devel ]; then
+	[ -e $t/rpm-elfutils ] && exit 0
+	exit 1
+fi
 [ -e $t/pkgdrv ] && case \$5 in *libcuda*) echo nvidia-linux-grid-580; exit 0 ;; esac
 exit 1
 EOF
@@ -190,13 +227,13 @@ mkdisc() {   # mkdisc <version>: the disc's nvidia/ folder with the Linux driver
 export PATH=$t/bin:$PATH GS_STATE_DIR=$t/state GS_GRIDD=$t/nvidia-gridd GS_DRIVER_VERSION=999.1 GS_MODPROBE_DIR=$t/modprobe \
 	GS_XMODDIRS=$t/xnone GS_DISC_DIR=$t/disc GS_PKG=none GS_PCI_DEVICES_DIR=$t/empty \
 	GS_KERNEL=9.9.9-test GS_BOOT_DIR=$t/boot GS_MODULES_DIR=$t/mod GS_PREREQ_PATH=$t/pre GS_SESSION_TYPE=tty GS_SYSMOD=$t/sysmod \
-	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc
+	GS_INSTALLER_LOG=$t/nvidia-installer.log GS_USR_SRC=$t/usrsrc GS_EFIVARS_DIR=$t/efivars
 conf=$t/modprobe/nvidia-vgpu-guest.conf
 state=$t/state
 mkdir -p "$t/xnone"
 fresh() {
 	rm -rf "$conf" "$state" "$ev" "$t/disc" "$t/dm" "$t/pkgdrv" "$t/pre" "$t/mod" "$t/boot" "$t/apt-missing" "$t/sysmod" "$t/noheaders" "$t"/libcuda.so.* \
-		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc"
+		"$t/license" "$t/nvidia-installer.log" "$t/usrsrc" "$t/nodrm" "$t/dnf-no-elfutils" "$t/rpm-elfutils" "$t/zypper-no-dkms" "$t/pacman-no-multilib" "$t/efivars"
 	mkdir -p "$t/boot"
 	: >"$ev"
 	GS_KERNEL=9.9.9-test sh "$t/provide"
@@ -382,7 +419,7 @@ mkdisc 999.1
 env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
 check "--yes installs the disc's driver, then the setting and the files" \
-	'[ "$rc" = 0 ] && [ "$(grep -c "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary$" "$ev")" = 1 ] && [ -f "$conf" ] &&
+	'[ "$rc" = 0 ] && [ "$(grep -c "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms$" "$ev")" = 1 ] && [ -f "$conf" ] &&
 	patched "$t/nvidia-gridd" && grep -q "NVIDIA.s guest driver 999.1 installed from $t/disc/linux/" "$t/out"'
 : >"$ev"
 env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" </dev/null >"$t/out" 2>&1
@@ -468,7 +505,7 @@ printf '\na\n' | env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" >"$t/ou
 rc=$?
 check "open module, Enter: replace (the default) installs the proprietary module" \
 	'[ "$rc" = 0 ] && grep -q "open kernel module is installed. This host needs" "$t/out" && grep -q "\[R/p/s\]" "$t/out" &&
-	[ "$(grep -n "^nvidia-uninstall" "$ev" | cut -d: -f1)" -lt "$(grep -n "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary$" "$ev" | cut -d: -f1)" ]'
+	[ "$(grep -n "^nvidia-uninstall" "$ev" | cut -d: -f1)" -lt "$(grep -n "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms$" "$ev" | cut -d: -f1)" ]'
 
 # --yes replaces it
 fresh
@@ -478,7 +515,7 @@ env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/ou
 rc=$?
 check "open module, --yes: replace" \
 	'[ "$rc" = 0 ] && grep -q -- "--yes chooses replace" "$t/out" && grep -q "^nvidia-uninstall" "$ev" &&
-	grep -q "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary$" "$ev"'
+	grep -q "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms$" "$ev"'
 
 # --existing=patch: refused, exit 1, nothing changed
 fresh
@@ -583,9 +620,9 @@ for pm in dnf zypper pacman; do
 	fresh
 	nodrv
 	mkdisc 999.1
-	rm -rf "$t/pre" "$t/mod" "$t/libc32"
+	rm -rf "$t/pre" "$t/mod" "$t/libc32" "$t/rpm-elfutils"
 	case $pm in
-	dnf) k=6.9.0-100.fc40.x86_64; want="dnf install -y python3 gcc make kernel-devel-$k dkms glibc.i686" ;;
+	dnf) k=6.9.0-100.fc40.x86_64; want="dnf install -y python3 gcc make kernel-devel-$k dkms glibc.i686 elfutils-libelf-devel" ;;
 	zypper) k=6.4.0-150600.23-default; want="zypper -n install python3 gcc make kernel-default-devel dkms glibc-32bit" ;;
 	pacman) k=6.6.30-1-lts; want="pacman -S --needed --noconfirm python base-devel linux-lts-headers dkms lib32-glibc" ;;
 	esac
@@ -785,7 +822,7 @@ mkdisc 999.1
 : >"$t/dm"
 env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 check "a running desktop is stopped for NVIDIA's installer and started again" \
-	'[ "$(grep "display-manager\|^installer" "$ev" | tr "\n" "|")" = "systemctl is-active --quiet display-manager.service|systemctl stop display-manager.service|installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary|systemctl start display-manager.service|" ]'
+	'[ "$(grep "display-manager\|^installer" "$ev" | tr "\n" "|")" = "systemctl is-active --quiet display-manager.service|systemctl stop display-manager.service|installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms|systemctl start display-manager.service|" ]'
 
 # n to stopping it, or this terminal inside the desktop: nothing changes
 fresh
@@ -883,7 +920,7 @@ chmod 0644 "$t/usrsrc/nvidia-999.1/pahole.sh"
 env -u GS_DRIVER_VERSION GS_PCI_IDS=0x2204 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
 rc=$?
 check "Ampere-only fresh install: installs proprietary driver and pahole.sh, skips modprobe and driver files" \
-	'[ "$rc" = 0 ] && grep -qx "installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary" "$ev" &&
+	'[ "$rc" = 0 ] && grep -qx "installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms" "$ev" &&
 	[ "$(stat -c %a "$t/usrsrc/nvidia-999.1/pahole.sh")" = 755 ] && [ ! -e "$conf" ] && ! grep -q update-initramfs "$ev" &&
 	[ "$(sum "$t/nvidia-gridd")" = "$og" ] && ! patched "$t/libcuda.so.999.1"'
 
@@ -941,6 +978,182 @@ check "--force-patch on Ada-only guest: writes both dwords and patches driver fi
 sh "$t/tools/linux/install.sh" --uninstall --force-patch </dev/null >/dev/null 2>&1
 rc=$?
 check "--force-patch with --uninstall is a usage error" '[ "$rc" = 2 ]'
+
+# ---- v0.6.3 multi-distro hardening: Ubuntu drm_display_helper/linux-modules-extra, Arch [multilib], openSUSE dkms, --dkms, dracut, Fedora elfutils, UEFI Secure Boot
+
+# Ubuntu/apt: missing drm_display_helper installs linux-modules-extra-$kver (and staged kernel's when available)
+fresh
+nodrv
+mkdisc 999.1
+: >"$t/nodrm"
+: >"$t/boot/vmlinuz-6.8.0-45-generic"
+: >"$t/boot/vmlinuz-6.8.0-48-generic"
+mkdir -p "$t/mod/6.8.0-45-generic/build" "$t/mod/6.8.0-48-generic/build"
+: >"$t/mod/6.8.0-45-generic/build/Makefile"
+: >"$t/mod/6.8.0-48-generic/build/Makefile"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.8.0-45-generic sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: missing drm_display_helper installs linux-modules-extra for running and staged kernels" \
+	'[ "$rc" = 0 ] && grep -qx "apt-get install -y linux-modules-extra-6.8.0-45-generic linux-modules-extra-6.8.0-48-generic" "$ev" && grep -q "^installer" "$ev"'
+
+# has_drm_display_helper satisfied by /boot/config-$kv (CONFIG_DRM_DISPLAY_HELPER=y) or modules.builtin: does NOT request linux-modules-extra
+fresh
+nodrv
+mkdisc 999.1
+: >"$t/nodrm"
+printf 'CONFIG_DRM_DISPLAY_HELPER=y\n' >"$t/boot/config-9.9.9-test"
+env -u GS_DRIVER_VERSION GS_PKG=apt sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: CONFIG_DRM_DISPLAY_HELPER=y in /boot/config satisfies drm_display_helper without linux-modules-extra" \
+	'[ "$rc" = 0 ] && ! grep -q "linux-modules-extra" "$ev" && grep -q "^installer" "$ev"'
+
+fresh
+nodrv
+mkdisc 999.1
+: >"$t/nodrm"
+printf 'kernel/drivers/gpu/drm/display/drm_display_helper.ko\n' >"$t/mod/9.9.9-test/modules.builtin"
+env -u GS_DRIVER_VERSION GS_PKG=apt sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: modules.builtin entry satisfies drm_display_helper without linux-modules-extra" \
+	'[ "$rc" = 0 ] && ! grep -q "linux-modules-extra" "$ev" && grep -q "^installer" "$ev"'
+
+# Ubuntu linux-kvm: missing drm_display_helper and linux-modules-extra-$kver unavailable -> actionable linux-generic + reboot hint
+fresh
+nodrv
+mkdisc 999.1
+: >"$t/nodrm"
+mkdir -p "$t/mod/6.8.0-45-kvm/build"
+: >"$t/mod/6.8.0-45-kvm/build/Makefile"
+printf 'linux-modules-extra-6.8.0-45-kvm\n' >"$t/apt-missing"
+env -u GS_DRIVER_VERSION GS_PKG=apt GS_KERNEL=6.8.0-45-kvm sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "apt: linux-kvm without linux-modules-extra prints actionable linux-generic + reboot hint" \
+	'[ "$rc" = 0 ] && ! grep -q "linux-modules-extra-6.8.0-45-kvm" "$ev" && grep -q "linux-generic" "$t/out" && grep -q "linux-modules-extra" "$t/out"'
+
+# Installer failure with drm_display_helper / CONFIG_DRM in $ilog prints the linux-generic hint
+fresh
+nodrv
+mkdisc 999.1
+env -u GS_DRIVER_VERSION GS_TEST_IRC=1 GS_TEST_LOG='ERROR: modpost: "drm_dp_aux_register" [nvidia-drm.ko] undefined (drm_display_helper missing)' \
+	sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "installer failure mentioning drm_display_helper prints linux-generic + reboot hint" \
+	'[ "$rc" = 1 ] && grep -q "missing the drm_display_helper module" "$t/out" && grep -q "linux-generic" "$t/out"'
+
+# Arch Linux [multilib] disabled: skips lib32-glibc cleanly, prints note, passes --no-install-compat32-libs to .run
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/libc32"
+: >"$t/pacman-no-multilib"
+env -u GS_DRIVER_VERSION GS_PKG=pacman GS_KERNEL=6.6.30-1-lts sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "Arch [multilib] disabled: skips lib32-glibc cleanly and passes --no-install-compat32-libs" \
+	'[ "$rc" = 0 ] && ! grep -q "lib32-glibc" "$ev" &&
+	grep -q "lib32-glibc skipped because \[multilib\] is disabled in /etc/pacman.conf" "$t/out" &&
+	grep -qx "installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary --dkms --no-install-compat32-libs" "$ev"'
+
+# openSUSE zypper missing dkms: warns clearly, skips dkms package, omits --dkms when dkms binary is absent, and continues cleanly
+fresh
+nodrv
+mkdisc 999.1
+rm -f "$t/pre/dkms"
+: >"$t/zypper-no-dkms"
+mkdir -p "$t/bin_nodkms"
+for f in "$t/bin"/*; do
+	b=$(basename "$f")
+	[ "$b" = dkms ] && continue
+	ln -sf "$f" "$t/bin_nodkms/$b"
+done
+# Strip any system dkms from PATH as well by placing only bin_nodkms + minimal standard dirs if dkms is absent, or shadowing? Wait: check if host has dkms.
+PATH=$t/bin_nodkms:/usr/bin:/bin env -u GS_DRIVER_VERSION GS_PKG=zypper GS_KERNEL=6.4.0-150600.23-default sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+if command -v dkms >/dev/null 2>&1; then
+	want_zyp_inst="installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary"
+else
+	want_zyp_inst="installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary"
+fi
+# If host /usr/sbin/dkms or /usr/bin/dkms exists, test --dkms omission using a PATH without host dkms directory:
+if ! PATH=$t/bin_nodkms:/usr/bin:/bin command -v dkms >/dev/null 2>&1; then
+	check "openSUSE zypper without dkms: warns cleanly, skips dkms package, omits --dkms, and continues" \
+		'[ "$rc" = 0 ] && ! grep -q " dkms" "$ev" &&
+		grep -q "dkms is unavailable in configured zypper repositories; continuing without DKMS" "$t/out" &&
+		grep -qx "$want_zyp_inst" "$ev"'
+else
+	check "openSUSE zypper without dkms: warns cleanly, skips dkms package, and continues" \
+		'[ "$rc" = 0 ] && ! grep -q " dkms" "$ev" &&
+		grep -q "dkms is unavailable in configured zypper repositories; continuing without DKMS" "$t/out" &&
+		grep -q "^installer NVIDIA-Linux-x86_64-999.1-grid.run --silent --kernel-module-type=proprietary" "$ev"'
+fi
+
+# Multi-kernel dracut: prefers dracut --regenerate-all --force, falls back to dracut -f if --regenerate-all fails
+fresh
+mkdir -p "$t/bin_dracut"
+cat >"$t/bin_dracut/dracut" <<EOF
+#!/bin/sh
+echo "dracut \$*" >>$ev
+if [ -e $t/dracut-regen-fail ] && [ "\$1" = "--regenerate-all" ]; then exit 1; fi
+exit 0
+EOF
+chmod +x "$t/bin_dracut/dracut"
+(GS_INITRAMFS_PATH=$t/bin_dracut inst --yes </dev/null)
+rc1=$?
+check "dracut: uses dracut --regenerate-all --force for multi-kernel initramfs" \
+	'[ "$rc1" = 0 ] && grep -qx "dracut --regenerate-all --force" "$ev" && ! grep -qx "dracut -f" "$ev"'
+fresh
+: >"$t/dracut-regen-fail"
+(GS_INITRAMFS_PATH=$t/bin_dracut inst --yes </dev/null)
+rc2=$?
+rm -f "$t/dracut-regen-fail"
+check "dracut: falls back to dracut -f when --regenerate-all --force fails" \
+	'[ "$rc2" = 0 ] && grep -qx "dracut --regenerate-all --force" "$ev" && grep -qx "dracut -f" "$ev"'
+
+# Fedora dnf: skips elfutils-libelf-devel gracefully when dnf info reports it unavailable
+fresh
+nodrv
+mkdisc 999.1
+rm -rf "$t/pre" "$t/mod" "$t/libc32" "$t/rpm-elfutils"
+: >"$t/dnf-no-elfutils"
+env -u GS_DRIVER_VERSION GS_PKG=dnf GS_KERNEL=6.9.0-100.fc40.x86_64 sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "dnf: skips elfutils-libelf-devel cleanly when unavailable in repos" \
+	'[ "$rc" = 0 ] && grep -qx "dnf install -y python3 gcc make kernel-devel-6.9.0-100.fc40.x86_64 dkms glibc.i686" "$ev" && grep -q "^installer" "$ev"'
+
+# UEFI Secure Boot: efivars SecureBoot-* last byte 0x01 warns on install; 0x00 stays quiet; $ilog rejection prints MOK hint
+fresh
+nodrv
+mkdisc 999.1
+mkdir -p "$t/efivars"
+printf '\006\000\000\000\000' >"$t/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "UEFI Secure Boot disabled (0x00): no Secure Boot warning" \
+	'[ "$rc" = 0 ] && ! grep -q "Secure Boot" "$t/out"'
+
+fresh
+nodrv
+mkdisc 999.1
+mkdir -p "$t/efivars"
+printf '\006\000\000\000\001' >"$t/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+env -u GS_DRIVER_VERSION sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc=$?
+check "UEFI Secure Boot enabled (0x01): prints MOK / Secure Boot note on install" \
+	'[ "$rc" = 0 ] && grep -q "UEFI Secure Boot is enabled" "$t/out" && grep -q "mokutil" "$t/out"'
+
+fresh
+nodrv
+mkdisc 999.1
+env -u GS_DRIVER_VERSION GS_TEST_IRC=1 GS_TEST_LOG='ERROR: Unable to load the kernel module nvidia.ko: Required key not available' \
+	sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out" 2>&1
+rc1=$?
+rm -f "$t/nvidia-installer.log"
+env -u GS_DRIVER_VERSION GS_TEST_IRC=1 GS_TEST_LOG='modprobe: ERROR: could not insert nvidia: Key was rejected by service' \
+	sh "$t/tools/linux/install.sh" --yes </dev/null >"$t/out2" 2>&1
+rc2=$?
+check "Secure Boot rejection in installer log prints MOK enrollment / Secure Boot explanation" \
+	'[ "$rc1" = 1 ] && [ "$rc2" = 1 ] &&
+	grep -q "UEFI Secure Boot blocked loading" "$t/out" && grep -q "mokutil" "$t/out" &&
+	grep -q "UEFI Secure Boot blocked loading" "$t/out2" && grep -q "mokutil" "$t/out2"'
 
 # nothing of ours stays: no service, timer, udev rule or startup entry is written anywhere
 check "the tools write no service, timer, udev rule or startup entry" \

@@ -34,7 +34,7 @@ No. On Windows R620 (`621.x`) guests, no driver files are modified: every `.sys`
 
 ### Does it flash firmware, run background services, patch live memory, or install runtime kernel hooks?
 - **No firmware flashing:** Everything is software-only. Pre-driver PCIe, Tensor, and Tier 2 BAR1 settings are written to volatile registers and reset on power-off; the GPU vBIOS is never modified.
-- **No extra background services or polling loops:** VFs are configured once at boot by standard oneshot systemd units, and the open-C scheduler runs inside `nvidia/nv.c` without background worker processes. (On Proxmox VE, an event-driven systemd `.path` unit handles per-VF sysfs settings such as `--fps-cap=off` or `--vf-bar1` when a VM stops or starts.)
+- **No extra background services or polling loops:** VFs are configured once at boot by standard oneshot systemd units, and the default CPU-RM scheduler fix is a static 2-byte (`R580`) / 6-byte (`R620`) binary patch in `nv-kernel.o_binary` with zero timers, zero sleeps, and zero background workers. (On Proxmox VE, an event-driven systemd `.path` unit handles per-VF sysfs settings such as `--fps-cap=off` or `--vf-bar1` when a VM stops or starts.)
 - **No live memory patching or runtime kernel hooks:** Host driver edits are applied once to `nv-kernel.o_binary` at install time before linking `nvidia.ko`. `CONFIG_LIVEPATCH`, `ftrace`, and `kprobes` are not used.
 - **Reversible:** Stock NVIDIA files are backed up on the host and restored by `sudo geforce-sriov uninstall`.
 

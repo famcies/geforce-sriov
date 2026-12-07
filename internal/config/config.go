@@ -142,7 +142,7 @@ type Config struct {
 	DCUnlocks         bool            // default true per D-DEFAULT-DC-WS
 	TensorFP32        bool            // default true per D-DEFAULT-DC-WS (Ampere/Ada 2x FP32-accumulate Tensor Core unlock)
 	BlackwellMIG      bool            // default true per D-DEFAULT-DC-WS (R620+ Blackwell Universal MIG)
-	OpenCScheduler    bool            // default true (open-C cprm-nostall-nvc.patch)
+	OpenCScheduler    bool            // default false (zero-timer binary scheduler/nopmudis edit; set openc_scheduler=on for open-C cprm-nostall-nvc.patch)
 	D3ColdOff         bool            // d3cold=off
 	GuestTools        bool            // default true
 	GuestToolsStorage string          // default "local"
@@ -171,7 +171,7 @@ func Default() Config {
 		DCUnlocks:         true,
 		TensorFP32:        true,
 		BlackwellMIG:      true,
-		OpenCScheduler:    true,
+		OpenCScheduler:    false,
 		GuestTools:        true,
 		GuestToolsStorage: DefaultStorage,
 		SRIOVManage:       DefaultSRIOVTool,

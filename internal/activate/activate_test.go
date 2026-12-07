@@ -120,6 +120,7 @@ func addFakeCard(fh *sys.FakeHost, s fakeCardSpec) {
 	fh.AddFile(filepath.Join(realDevDir, "class"), "0x030000\n")
 	fh.AddFile(filepath.Join(realDevDir, "d3cold_allowed"), "1\n")
 	fh.AddFile(filepath.Join(realDevDir, "power", "control"), "auto\n")
+	fh.AddFile(filepath.Join(realDevDir, "driver_override"), "\n")
 	fh.AddFile(filepath.Join(realDevDir, "remove"), "")
 	if s.bootVGA {
 		fh.AddFile(filepath.Join(realDevDir, "boot_vga"), "1\n")
@@ -153,6 +154,7 @@ func addFakeCard(fh *sys.FakeHost, s fakeCardSpec) {
 	if s.driver != "" {
 		fh.AddSymlink(filepath.Join(realDevDir, "driver"), "/sys/bus/pci/drivers/"+s.driver)
 		fh.AddFile(fmt.Sprintf("/sys/bus/pci/drivers/%s/unbind", s.driver), "")
+		fh.AddFile(fmt.Sprintf("/sys/bus/pci/drivers/%s/bind", s.driver), "")
 	}
 
 	for _, comp := range s.companions {
@@ -183,6 +185,7 @@ func addFakeVFs(fh *sys.FakeHost, pfStr string, vfBDFs []string, driver string, 
 		fh.AddFile(filepath.Join(vfReal, "vendor"), "0x10de\n")
 		fh.AddFile(filepath.Join(vfReal, "device"), "0x2786\n")
 		fh.AddFile(filepath.Join(vfReal, "class"), "0x030000\n")
+		fh.AddFile(filepath.Join(vfReal, "driver_override"), "\n")
 		fh.AddFile(filepath.Join(vfReal, "power", "control"), "auto\n")
 		fh.AddFile(filepath.Join(vfReal, "power", "runtime_status"), "active\n")
 		if driver != "" {
@@ -196,8 +199,76 @@ func addFakeVFs(fh *sys.FakeHost, pfStr string, vfBDFs []string, driver string, 
 	}
 }
 
+func wireFakePCISysfs(fh *sys.FakeHost, vfMap map[string][]string) {
+	fh.WriteHook = func(resolvedPath string, data []byte) error {
+		val := strings.TrimSpace(string(data))
+		// /sys/bus/pci/drivers/<drv>/unbind
+		if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/unbind") {
+			if real, err := fh.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				_ = fh.Remove(filepath.Join(real, "driver"))
+			}
+			return nil
+		}
+		// /sys/bus/pci/drivers/<drv>/bind
+		if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/bind") {
+			drv := filepath.Base(filepath.Dir(resolvedPath))
+			if real, err := fh.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				fh.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+drv)
+				ensureFakeVFNvidiaAttrs(fh, real, drv)
+			}
+			return nil
+		}
+		// /sys/bus/pci/drivers_probe
+		if resolvedPath == "/sys/bus/pci/drivers_probe" {
+			if real, err := fh.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+				if ov, err := sys.ReadTrimmed(fh, filepath.Join(real, "driver_override")); err == nil && ov != "" {
+					fh.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+ov)
+					ensureFakeVFNvidiaAttrs(fh, real, ov)
+				}
+			}
+			return nil
+		}
+		// .../sriov_numvfs
+		if filepath.Base(resolvedPath) == "sriov_numvfs" {
+			n, err := strconv.Atoi(val)
+			if err == nil && n > 0 {
+				pfStr := filepath.Base(filepath.Dir(resolvedPath))
+				vfs := vfMap[pfStr]
+				if len(vfs) == 0 {
+					if pfBDF, perr := devices.ParseBDF(pfStr); perr == nil {
+						for i := 0; i < n; i++ {
+							vfs = append(vfs, fmt.Sprintf("%04x:%02x:%02x.%x", pfBDF.Domain, pfBDF.Bus, pfBDF.Slot, i+4))
+						}
+					}
+				} else if len(vfs) > n {
+					vfs = vfs[:n]
+				}
+				if len(vfs) > 0 {
+					addFakeVFs(fh, pfStr, vfs, "", 0)
+				}
+			}
+		}
+		return nil
+	}
+}
+
+func ensureFakeVFNvidiaAttrs(fh *sys.FakeHost, devRealDir, drv string) {
+	if drv != "nvidia" {
+		return
+	}
+	if _, err := fh.Lstat(filepath.Join(devRealDir, "physfn")); err != nil {
+		return
+	}
+	if _, err := fh.Stat(filepath.Join(devRealDir, "nvidia", "current_vgpu_type")); err != nil {
+		fh.AddFile(filepath.Join(devRealDir, "nvidia", "current_vgpu_type"), "0\n")
+		fh.AddFile(filepath.Join(devRealDir, "nvidia", "creatable_vgpu_types"), "943 : NVIDIA RTX6000-Ada-3Q\n1521 : NVIDIA RTX-PRO-6000-4Q\n")
+		fh.AddFile(filepath.Join(devRealDir, "nvidia", "vgpu_params"), "\n")
+	}
+}
+
 func wireStandardExecHandler(fh *sys.FakeHost, vfMap map[string][]string) {
 	fh.AddFile(config.DefaultSRIOVTool, "#!/bin/sh\n")
+	wireFakePCISysfs(fh, vfMap)
 	fh.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 		switch name {
 		case "modprobe":
@@ -260,8 +331,16 @@ func wireStandardExecHandler(fh *sys.FakeHost, vfMap map[string][]string) {
 					}
 				}
 			}
+			if mod == "pci-pf-stub" {
+				fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/bind", "")
+				fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/unbind", "")
+				fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/new_id", "")
+				fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/remove_id", "")
+			}
 			if mod == "nvidia" {
 				fh.AddFile("/proc/driver/nvidia/params", "EnableGpuFirmware: 0\n")
+				fh.AddFile("/sys/bus/pci/drivers/nvidia/bind", "")
+				fh.AddFile("/sys/bus/pci/drivers/nvidia/unbind", "")
 				// Bind PFs to nvidia.
 				for pf := range vfMap {
 					if real, err := fh.Realpath("/sys/bus/pci/devices/" + pf); err == nil {
@@ -307,6 +386,7 @@ func fastOpts(buf *bytes.Buffer) Options {
 		TransitionWait:  50 * time.Millisecond,
 		RescanWait:      50 * time.Millisecond,
 		EnableRetryWait: 50 * time.Millisecond,
+		VFSettleWait:    time.Millisecond,
 		VFBindWait:      50 * time.Millisecond,
 		VFTypesWait:     50 * time.Millisecond,
 		VFActiveWait:    50 * time.Millisecond,
@@ -1082,7 +1162,7 @@ func TestDisplayBootGPUAndHostCUDA(t *testing.T) {
 				sawModeset = true
 			}
 		case "nvidia_drm":
-			if strings.Contains(joined, "modeset=1") && strings.Contains(joined, "fbdev=1") && strings.Contains(joined, "gpu_allow=0x300") {
+			if strings.Contains(joined, "modeset=1") && strings.Contains(joined, "fbdev=1") && strings.Contains(joined, "gpu_allow=0x300") && !strings.Contains(joined, "fbdev=0") {
 				sawDRM = true
 			}
 		}
@@ -1092,6 +1172,70 @@ func TestDisplayBootGPUAndHostCUDA(t *testing.T) {
 	}
 	if !fh.UnitsActive["display-manager.service"] {
 		t.Fatalf("expected display-manager.service restarted after activation")
+	}
+}
+
+func TestHostDisplayNvidiaDRMFBDev(t *testing.T) {
+	cases := []struct {
+		name      string
+		mode      config.HostDisplayMode
+		wantFBDev string
+		forbidArg string
+	}{
+		{
+			name:      "console",
+			mode:      config.HostDisplayConsole,
+			wantFBDev: "fbdev=1",
+			forbidArg: "fbdev=0",
+		},
+		{
+			name:      "desktop",
+			mode:      config.HostDisplayDesktop,
+			wantFBDev: "fbdev=0",
+			forbidArg: "fbdev=1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := sys.NewFakeHost()
+			adaBDF, _ := devices.ParsePF("0000:03:00.0")
+			addFakeCard(fh, fakeCardSpec{
+				bdf: "0000:03:00.0", deviceID: 0x2786, bootVGA: true, hasSRIOV: true, totalVFs: 4,
+			})
+			vfMap := map[string][]string{"0000:03:00.0": {"0000:03:00.4"}}
+			wireStandardExecHandler(fh, vfMap)
+
+			cfg := config.Default()
+			cfg.BDFs = []devices.BDF{adaBDF}
+			cfg.VFs = 1
+			cfg.HostDisplay = tc.mode
+
+			var out bytes.Buffer
+			if err := Run(context.Background(), fh, cfg, fastOpts(&out)); err != nil {
+				t.Fatalf("host_display=%s activation failed: %v\n%s", tc.mode, err, out.String())
+			}
+
+			var drmArgs []string
+			for _, call := range fh.Calls {
+				if call.Name == "modprobe" && len(call.Args) > 0 && call.Args[0] == "nvidia_drm" {
+					drmArgs = call.Args
+					break
+				}
+			}
+			if len(drmArgs) == 0 {
+				t.Fatalf("expected modprobe nvidia_drm call for host_display=%s (calls=%+v)", tc.mode, fh.Calls)
+			}
+			joined := strings.Join(drmArgs, " ")
+			for _, want := range []string{"modeset=1", tc.wantFBDev, "gpu_allow=0x300"} {
+				if !strings.Contains(joined, want) {
+					t.Fatalf("host_display=%s: expected %q in modprobe nvidia_drm args %q", tc.mode, want, joined)
+				}
+			}
+			if strings.Contains(joined, tc.forbidArg) {
+				t.Fatalf("host_display=%s: unexpected %q in modprobe nvidia_drm args %q", tc.mode, tc.forbidArg, joined)
+			}
+		})
 	}
 }
 
@@ -1150,13 +1294,20 @@ func TestLiveSchedulerAndLoadDriverAndNumVFsFallback(t *testing.T) {
 	})
 	fh.AddFile("/proc/driver/nvidia/params", "EnableGpuFirmware: 0\n")
 
-	// Intentionally omit /usr/lib/nvidia/sriov-manage so sysfs sriov_numvfs fallback runs.
+	// Exercise native VF enable + live scheduler without external sriov-manage.
+	wireFakePCISysfs(fh, map[string][]string{"0000:03:00.0": {"0000:03:00.4", "0000:03:00.5"}})
 	schedPolicy := "Best Effort"
 	fh.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
 		switch name {
 		case "modprobe":
 			if len(args) > 0 {
 				fh.AddFile(fmt.Sprintf("/sys/module/%s/refcnt", args[0]), "0\n")
+				if args[0] == "pci-pf-stub" {
+					fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/bind", "")
+					fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/unbind", "")
+					fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/new_id", "")
+					fh.AddFile("/sys/bus/pci/drivers/pci-pf-stub/remove_id", "")
+				}
 				if args[0] == "geforce_sriov" {
 					fh.AddFile("/sys/module/geforce_sriov/parameters/bdfs", "0000:03:00.0\n")
 					fh.AddFile("/sys/module/geforce_sriov/parameters/vfs", "2\n")

@@ -144,11 +144,15 @@ func applyPlan(ctx context.Context, h sys.Host, patcher driver.Patcher, snap Hos
 		return ExitFail
 	}
 
-	// 2. Compute D194 livepatch/identity plan and install systemd units.
+	// 2. Compute D194 livepatch/identity plan and install systemd units (+ libvirt hook if present).
 	selectedCards := selectedActivateCards(snap, plan.Config)
 	lpPlan := activate.PlanLivepatch(plan.Config, selectedCards)
 	if err := installSystemdUnits(ctx, h, snap, plan.Config, lpPlan, binDir, hookPath, stdout); err != nil {
 		fmt.Fprintf(stderr, "geforce-sriov setup: install systemd units failed: %v\n", err)
+		return ExitFail
+	}
+	if err := installLibvirtQEMUHook(h, binDir, stdout); err != nil {
+		fmt.Fprintf(stderr, "geforce-sriov setup: install libvirt QEMU hook failed: %v\n", err)
 		return ExitFail
 	}
 
@@ -428,6 +432,9 @@ func runDryPlan(ctx context.Context, h sys.Host, snap HostSnapshot, plan *SetupP
 		fmt.Fprintf(stdout, "[dry-run] Would write %s.\n", config.DefaultConfigPath)
 	}
 	fmt.Fprintf(stdout, "[dry-run] Would install and enable systemd units in %s (binary dir %s).\n", systemdDir, binDir)
+	if fi, err := h.Stat(hostPath(h, "/etc/libvirt")); err == nil && fi.IsDir() {
+		fmt.Fprintln(stdout, "[dry-run] Would install managed libvirt QEMU prepare hook under /etc/libvirt/hooks (preserving any custom user hook).")
+	}
 
 	if !plan.SkipDriver {
 		hostVer := snap.InstalledDriver
@@ -636,6 +643,59 @@ func installSystemdUnits(ctx context.Context, h sys.Host, snap HostSnapshot, cfg
 	if cfg.HasAnyExplicitVFTypes() {
 		fmt.Fprintln(stdout, "Installed static watch unit geforce-sriov-retype.path (started by activation).")
 	}
+	return nil
+}
+
+// installLibvirtQEMUHook installs a managed libvirt QEMU prepare hook when /etc/libvirt
+// is present so libvirt domains with <geforce-sriov:vgpu> metadata have their VF types
+// applied automatically before QEMU starts. Never clobbers an existing custom user hook.
+func installLibvirtQEMUHook(h sys.Host, binDir string, stdout io.Writer) error {
+	etcLibvirt := hostPath(h, "/etc/libvirt")
+	fi, err := h.Stat(etcLibvirt)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+
+	content := []byte(vm.RenderLibvirtQEMUHook(binDir))
+	binPath := filepath.Join(binDir, "geforce-sriov")
+	if strings.TrimSpace(binDir) == "" {
+		binPath = "/usr/local/bin/geforce-sriov"
+	}
+
+	dropInDir := hostPath(h, vm.LibvirtHookDropInDir)
+	if dfi, err := h.Stat(dropInDir); err == nil && dfi.IsDir() {
+		dest := hostPath(h, vm.LibvirtHookDropIn)
+		if err := h.AtomicWriteFile(dest, content, 0o755); err != nil {
+			return fmt.Errorf("write %s: %w", vm.LibvirtHookDropIn, err)
+		}
+		_ = h.Chmod(dest, 0o755)
+		fmt.Fprintf(stdout, "Installed libvirt QEMU prepare hook at %s.\n", vm.LibvirtHookDropIn)
+		return nil
+	}
+
+	mainHook := hostPath(h, vm.LibvirtHookMainPath)
+	if existing, err := h.ReadFile(mainHook); err == nil {
+		if !strings.Contains(string(existing), vm.LibvirtHookMarker) {
+			fmt.Fprintf(stdout, "Note: custom %s exists and was not modified; add: [ \"$2\" = \"prepare\" ] && [ \"$3\" = \"begin\" ] && %s vm prepare-libvirt \"$1\"\n",
+				vm.LibvirtHookMainPath, binPath)
+			return nil
+		}
+		if err := h.AtomicWriteFile(mainHook, content, 0o755); err != nil {
+			return fmt.Errorf("update %s: %w", vm.LibvirtHookMainPath, err)
+		}
+		_ = h.Chmod(mainHook, 0o755)
+		fmt.Fprintf(stdout, "Updated libvirt QEMU prepare hook at %s.\n", vm.LibvirtHookMainPath)
+		return nil
+	}
+
+	if err := h.MkdirAll(filepath.Dir(mainHook), 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(vm.LibvirtHookMainPath), err)
+	}
+	if err := h.AtomicWriteFile(mainHook, content, 0o755); err != nil {
+		return fmt.Errorf("write %s: %w", vm.LibvirtHookMainPath, err)
+	}
+	_ = h.Chmod(mainHook, 0o755)
+	fmt.Fprintf(stdout, "Installed libvirt QEMU prepare hook at %s.\n", vm.LibvirtHookMainPath)
 	return nil
 }
 

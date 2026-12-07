@@ -21,6 +21,8 @@ func setupHostModsBuildHost(h *sys.FakeHost, kver, hostVer, guestVer string) {
 	h.AddFile("/usr/src/nvidia-"+hostVer+"/Makefile", "modules:\n")
 	h.AddFile("/usr/src/nvidia-"+hostVer+"/Kbuild", "obj-m := nvidia.o\n")
 	h.AddFile("/usr/src/nvidia-"+hostVer+"/nvidia/nv-kernel.o_binary", "FAKE-NV-OBJ")
+	h.AddFile("/usr/src/nvidia-"+hostVer+"/nvidia/nv.c", sampleNVC)
+	h.AddFile("/usr/src/nvidia-"+hostVer+"/nvidia/nv-pci.c", sampleNVPciC)
 	h.AddFile("/usr/src/nvidia-"+hostVer+"/dummy.txt", "line1\n")
 	h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+hostVer, "STOCK-PLUGIN")
 	h.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+hostVer)

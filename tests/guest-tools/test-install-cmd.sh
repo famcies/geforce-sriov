@@ -23,13 +23,22 @@ if grep -q 'install.cmd" %\* /uninstall' "$un"; then ok "uninstall.cmd passes it
 else bad "uninstall.cmd passes its own arguments through, /uninstall last"; fi
 
 plain=$(sed -n '/^:elevate_plain/,/^:parse/p' "$cmd")
-if [ -n "$plain" ] && ! printf '%s\n' "$plain" | grep -q ArgumentList && printf '%s\n' "$plain" | grep -q '^pause'; then ok "a double-click elevation has no -ArgumentList and pauses"
-else bad "a double-click elevation has no -ArgumentList and pauses"; fi
+if [ -n "$plain" ] && ! printf '%s\n' "$plain" | grep -q ArgumentList &&
+	printf '%s\n' "$plain" | grep -q -- '-Wait -PassThru' &&
+	printf '%s\n' "$plain" | grep -q 'exit \$p\.ExitCode' &&
+	printf '%s\n' "$plain" | grep -q '^if not "%GS_RC%"=="0" pause$' &&
+	printf '%s\n' "$plain" | grep -q '^exit /b %GS_RC%$' &&
+	! printf '%s\n' "$plain" | grep -q '^pause$'; then ok "a double-click elevation waits without -ArgumentList, propagates exit code, and avoids simultaneous pause"
+else bad "a double-click elevation waits without -ArgumentList, propagates exit code, and avoids simultaneous pause"; fi
 
-# uninstall.cmd always passes /uninstall, so it elevates through the with-arguments path: a declined prompt must not close the window unread.
+# uninstall.cmd always passes /uninstall, so it elevates through the with-arguments path: wait, propagate exit code, pause only on failure.
 withargs=$(sed -n '/^:elevate$/,/^:elevate_plain/p' "$cmd" | sed -n '/ArgumentList .%\*/,$p')
-if printf '%s\n' "$withargs" | sed -n '1,3p' | grep -q '^pause'; then ok "an elevation with arguments (uninstall.cmd) pauses too"
-else bad "an elevation with arguments (uninstall.cmd) pauses too"; fi
+if printf '%s\n' "$withargs" | grep -q -- '-Wait -PassThru' &&
+	printf '%s\n' "$withargs" | grep -q 'exit \$p\.ExitCode' &&
+	printf '%s\n' "$withargs" | grep -q '^if not "%GS_RC%"=="0" pause$' &&
+	printf '%s\n' "$withargs" | grep -q '^exit /b %GS_RC%$' &&
+	! printf '%s\n' "$withargs" | grep -q '^pause$'; then ok "an elevation with arguments (uninstall.cmd) waits, propagates exit code, and pauses only on failure"
+else bad "an elevation with arguments (uninstall.cmd) waits, propagates exit code, and pauses only on failure"; fi
 
 for f in "$here"/../../guest-tools/*.cmd; do
 	n=$(basename "$f")

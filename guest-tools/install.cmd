@@ -22,14 +22,16 @@ if defined GS_YES (
 )
 echo Administrator rights are needed. Asking Windows for them...
 if "%~1"=="" goto elevate_plain
-powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath '%GS_SELF%' -ArgumentList '%*'"
-pause
-exit /b
+powershell -NoProfile -Command "try { $p = Start-Process -Verb RunAs -Wait -PassThru -ErrorAction Stop -FilePath '%GS_SELF%' -ArgumentList '%*'; exit $p.ExitCode } catch { Write-Host $_.Exception.Message; exit 1 }"
+set GS_RC=%errorlevel%
+if not "%GS_RC%"=="0" pause
+exit /b %GS_RC%
 :elevate_plain
 rem No arguments (a double-click): Windows PowerShell 5.1 rejects an empty argument list for Start-Process, so none is passed.
-powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath '%GS_SELF%'"
-pause
-exit /b
+powershell -NoProfile -Command "try { $p = Start-Process -Verb RunAs -Wait -PassThru -ErrorAction Stop -FilePath '%GS_SELF%'; exit $p.ExitCode } catch { Write-Host $_.Exception.Message; exit 1 }"
+set GS_RC=%errorlevel%
+if not "%GS_RC%"=="0" pause
+exit /b %GS_RC%
 :parse
 set GS_ARGS=
 set GS_UN=

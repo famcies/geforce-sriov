@@ -371,6 +371,7 @@ func BuildGuestISO(ctx context.Context, h sys.Host, cfg config.Config, opts Buil
 	if err := h.MkdirAll(stateDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create state directory %s: %w", stateDir, err)
 	}
+	_ = h.Chmod(stateDir, 0o755)
 	if err := h.MkdirAll(filepath.Dir(loc.Path), 0o755); err != nil {
 		return nil, fmt.Errorf("create ISO output directory %s: %w", filepath.Dir(loc.Path), err)
 	}
@@ -426,6 +427,13 @@ func BuildGuestISO(ctx context.Context, h sys.Host, cfg config.Config, opts Buil
 	if err := h.Rename(partPath, loc.Path); err != nil {
 		_ = h.Remove(partPath)
 		return nil, fmt.Errorf("install ISO to %s: %w", loc.Path, err)
+	}
+	// Ensure libvirt-qemu / unprivileged hypervisor workers can read the ISO.
+	_ = h.Chmod(loc.Path, 0o644)
+	if enforce, err := sys.ReadTrimmed(h, h.SysfsPath("fs", "selinux", "enforce")); err == nil && enforce == "1" {
+		if _, lpErr := h.LookPath("chcon"); lpErr == nil {
+			_, _ = h.Run(ctx, "chcon", "-t", "virt_content_t", loc.Path)
+		}
 	}
 
 	recPath := h.RootPath("var", "lib", "geforce-sriov", "guest-tools.rec")

@@ -323,8 +323,8 @@ func TestStatusO1WindowsVM(t *testing.T) {
 		if rc != ExitOK {
 			t.Fatalf("non-Proxmox --windows-vm must return 0, got %d (stderr=%s)", rc, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "--windows-vm uses Proxmox's qm guest exec; inside Windows run driver-setting.ps1 status") {
-			t.Errorf("missing non-Proxmox message:\n%s", out.String())
+		if !strings.Contains(out.String(), "--windows-vm uses Proxmox qm guest exec or libvirt virsh qemu-agent-command; inside Windows run driver-setting.ps1 status") {
+			t.Errorf("missing non-Proxmox/non-libvirt message:\n%s", out.String())
 		}
 	})
 
@@ -2507,6 +2507,31 @@ func TestUninstallRefreshesInitramfs(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(calls, "\n"), "dracut --regenerate-all --force") {
 			t.Fatalf("expected dracut --regenerate-all --force; calls:\n%s", strings.Join(calls, "\n"))
+		}
+	})
+
+	t.Run("limine_mkinitcpio_preferred_over_mkinitcpio", func(t *testing.T) {
+		h := newHealthyTwoGPUHost()
+		h.LookPaths["limine-mkinitcpio"] = "/usr/bin/limine-mkinitcpio"
+		h.LookPaths["mkinitcpio"] = "/usr/bin/mkinitcpio"
+		var calls []string
+		h.ExecHandler = func(name string, args []string) (sys.ExecResult, error) {
+			calls = append(calls, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+			return sys.ExecResult{ExitCode: 0}, nil
+		}
+		var out, errBuf bytes.Buffer
+		if rc := RunUninstall(ctx, h, UninstallOptions{}, &out, &errBuf); rc != ExitOK {
+			t.Fatalf("uninstall rc=%d stderr=%s", rc, errBuf.String())
+		}
+		joined := strings.Join(calls, "\n")
+		if !strings.Contains(joined, "limine-mkinitcpio") {
+			t.Fatalf("expected limine-mkinitcpio; calls:\n%s", joined)
+		}
+		if strings.Contains(joined, "mkinitcpio -P") {
+			t.Fatalf("should not invoke mkinitcpio -P when limine-mkinitcpio is present; calls:\n%s", joined)
+		}
+		if !strings.Contains(out.String(), "Refreshed initramfs (limine-mkinitcpio).") {
+			t.Fatalf("unexpected stdout:\n%s", out.String())
 		}
 	})
 

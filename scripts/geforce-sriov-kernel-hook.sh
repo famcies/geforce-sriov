@@ -51,11 +51,38 @@ if command -v timeout >/dev/null 2>&1; then
     limit="timeout 3600"
 fi
 
+detect_kernel_toolchain() {
+    kcfg=
+    for cand in \
+        "/lib/modules/$1/build/.config" \
+        "/lib/modules/$1/build/include/config/auto.conf" \
+        "/lib/modules/$1/build/include/generated/autoconf.h"; do
+        if [ -r "$cand" ]; then
+            kcfg=$cand
+            break
+        fi
+    done
+    [ -n "$kcfg" ] || return 0
+    if grep -Eq '^(CONFIG_CC_IS_CLANG=y|#define[[:space:]]+CONFIG_CC_IS_CLANG[[:space:]]+1)$' "$kcfg" 2>/dev/null; then
+        if grep -Eq '^(CONFIG_LD_IS_LLD=y|#define[[:space:]]+CONFIG_LD_IS_LLD[[:space:]]+1)$' "$kcfg" 2>/dev/null; then
+            export LLVM=1 CC=clang LD=ld.lld
+            if command -v llvm-objdump >/dev/null 2>&1; then
+                export OBJDUMP=llvm-objdump
+            fi
+        else
+            export CC=clang
+        fi
+    fi
+}
+
 if ! stock_module "$kernel" && command -v dkms >/dev/null 2>&1; then
     mkdir -p "$logs" 2>/dev/null
     say "asking DKMS to build stock NVIDIA module for kernel $kernel"
-    # shellcheck disable=SC2086
-    $limit dkms autoinstall -k "$kernel" >"$logs/$kernel.dkms.log" 2>&1 </dev/null || :
+    (
+        detect_kernel_toolchain "$kernel"
+        # shellcheck disable=SC2086
+        exec $limit dkms autoinstall -k "$kernel"
+    ) >"$logs/$kernel.dkms.log" 2>&1 </dev/null || :
 fi
 
 mkdir -p "$logs" 2>/dev/null

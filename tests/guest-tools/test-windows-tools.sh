@@ -282,26 +282,93 @@ $hags58x = Apply (Needed @(Get-NvDisplayDevices))
 Check ($rc -eq 0 -and -not $hags58x -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0) 'Blackwell 58x did not write RMSetVgpuGspPluginOffloadMode=0 without HAGS'
 Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628") -and $null -eq (Val $MODE) -and $null -eq (Val $BYPASS)) 'Blackwell 58x wrote Rm4598628 or HAGS values'
 
-# 62x Blackwell (standard)
+# 62x Blackwell (standard): Invoke-GspApply automatically applies HwSchMode=2 + RmDisableVgpuHwsBypass=1 and prints reboot reminder (idempotent; -SkipHags opts out)
 $global:typed = @{}; $global:writes = 0
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
-$rc = Quiet { Invoke-GspApply }
-$hags62x = Apply (Needed @(Get-NvDisplayDevices))
-Check ($rc -eq 0 -and $hags62x -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1'
+$out62 = @(Invoke-GspApply 6>&1)
+$rc = $out62[-1]
+$txt62 = ($out62 | Out-String)
+Check ($rc -eq 0 -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both) -and (Test-Path -LiteralPath $record) -and $txt62 -like '*Restart Windows to apply HwSchMode=2 and RmDisableVgpuHwsBypass=1*') 'Blackwell 62x Invoke-GspApply did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1 with reboot reminder'
 Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628")) 'Blackwell 62x wrote Linux-only Rm4598628'
+$firstRec = Saved; $global:writes = 0
+$rc2 = Quiet { Invoke-GspApply }
+Check ($rc2 -eq 0 -and $global:writes -eq 0 -and (Saved) -eq $firstRec) 'second Invoke-GspApply on Blackwell 62x was not idempotent'
 $null = Undo
+Check ($null -eq (Val $MODE) -and $null -eq (Val $BYPASS) -and -not (Test-Path -LiteralPath $record)) 'undo after Invoke-GspApply on Blackwell 62x did not restore original HAGS state'
 
-# 62x Blackwell (MIG)
+# -SkipHags opts out of HAGS in Invoke-GspApply
+$global:typed = @{}; $global:writes = 0
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
+Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
+$rc = Quiet { Invoke-GspApply -SkipHags }
+Check ($rc -eq 0 -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and $null -eq (Val $MODE) -and $null -eq (Val $BYPASS) -and -not (Test-Path -LiteralPath $record)) 'Invoke-GspApply -SkipHags still wrote HAGS values'
+
+# 62x Blackwell (MIG): Invoke-GspApply applies RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1
 function Get-PnpDevice { [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE&REV_A1\3&0'; FriendlyName = 'NVIDIA RTX Pro 6000 Blackwell DC-4-4Q'; Status = 'OK' } }
 $global:typed = @{}; $global:writes = 0
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'DriverVersion' }) 'String' '32.0.16.2140'
 Put ([pscustomobject]@{ Key = (Key '0010'); Name = 'InfPath' }) 'String' 'oem18.inf'
 $rc = Quiet { Invoke-GspApply }
-$hags62xMig = Apply (Needed @(Get-NvDisplayDevices))
-Check ($rc -eq 0 -and $hags62xMig -eq 'apply' -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both)) 'Blackwell 62x MIG did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1'
+Check ($rc -eq 0 -and (Get-RegVal $SVC $NAME) -eq 0 -and (Get-RegVal (Key '0010') $NAME) -eq 0 -and (Both) -and (Test-Path -LiteralPath $record)) 'Blackwell 62x MIG Invoke-GspApply did not write RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1'
 Check (-not $global:typed.ContainsKey("$SVC|Rm4598628") -and -not $global:typed.ContainsKey("$(Key '0010')|Rm4598628")) 'Blackwell 62x MIG wrote Linux-only Rm4598628'
 $null = Undo
+
+# ---- Zero-DISM Test-GridInfPackage (Primary: direct INF & DriverStore; Secondary: locale-independent pnputil; Fallback: DISM) & -ExpectedVersion ----
+$savedSysRoot = $env:SystemRoot
+$savedGwd2 = (Get-Item Function:Get-WindowsDriver).ScriptBlock
+function Get-WindowsDriver { param([switch]$Online) throw 'DISM must not be called when primary/secondary succeeds' }
+
+# Primary 1a: direct %SystemRoot%\INF\$infName scan (nvgridsw.cat / nvgridsw.inf case-insensitive; rejects nv_dispi.cat)
+$infRoot = Join-Path $PSScriptRoot 'sysroot'
+$infDir = Join-Path $infRoot 'INF'
+New-Item -ItemType Directory -Path $infDir -Force | Out-Null
+$env:SystemRoot = $infRoot
+[IO.File]::WriteAllText((Join-Path $infDir 'oem42.inf'), "[Version]`r`nSignature='$WINDOWS NT$'`r`nCatalogFile=NvGridSw.CAT`r`n")
+[IO.File]::WriteAllText((Join-Path $infDir 'oem43.inf'), "[Version]`r`nSignature='$WINDOWS NT$'`r`nCatalogFile=nv_dispi.cat`r`n")
+[IO.File]::WriteAllText((Join-Path $infDir 'oem44.inf'), "; original nvgridsw.inf package`r`n[Version]`r`n")
+Check (Test-GridInfPackage 'oem42.inf' (Key '0010')) 'Test-GridInfPackage missed direct INF with NvGridSw.CAT (without DISM)'
+Check (-not (Test-GridInfPackage 'oem43.inf' (Key '0010'))) 'Test-GridInfPackage matched direct consumer INF nv_dispi.cat'
+Check (Test-GridInfPackage 'oem44.inf' (Key '0010')) 'Test-GridInfPackage missed direct INF mentioning nvgridsw.inf'
+
+# Primary 1b: registry DriverStore path (FileRepository\nvgridsw.inf_ vs FileRepository\nv_dispi.inf_) when INF file is absent
+$global:typed = @{}
+Put ([pscustomobject]@{ Key = (Key '0020'); Name = 'InstalledDisplayDrivers' }) 'MultiString' @('C:\Windows\System32\DriverStore\FileRepository\nvgridsw.inf_amd64_deadbeef\nvldumdx.dll')
+Put ([pscustomobject]@{ Key = (Key '0021'); Name = 'InstalledDisplayDrivers' }) 'MultiString' @('C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_deadbeef\nvldumdx.dll')
+Check (Test-GridInfPackage 'oem99.inf' (Key '0020')) 'Test-GridInfPackage missed registry FileRepository\nvgridsw.inf_ (without DISM)'
+Check (-not (Test-GridInfPackage 'oem99.inf' (Key '0021'))) 'Test-GridInfPackage matched registry FileRepository\nv_dispi.inf_'
+
+# Secondary 2: locale-independent pnputil /enum-drivers blank-line stanza matching (German labels, no English header words!)
+$savedPnp = (Get-Item Function:Invoke-PnpUtilEnumDrivers).ScriptBlock
+function Invoke-PnpUtilEnumDrivers {
+	@(
+		'Veröffentlichter Name:     oem51.inf'
+		'Originalname:              nv_dispi.inf'
+		'Anbietername:              NVIDIA'
+		''
+		'Veröffentlichter Name:     oem52.inf'
+		'Originalname:              nvgridsw.inf'
+		'Anbietername:              NVIDIA'
+	)
+}
+Check (Test-GridInfPackage 'oem52.inf' (Key '0099')) 'Test-GridInfPackage missed locale-independent pnputil stanza for nvgridsw.inf (without DISM)'
+Check (-not (Test-GridInfPackage 'oem51.inf' (Key '0099'))) 'Test-GridInfPackage matched consumer INF via pnputil stanza'
+Check (-not (Test-GridInfPackage 'oem53.inf' (Key '0099'))) 'Test-GridInfPackage matched absent INF via pnputil'
+
+# Restore pnputil / DISM / SystemRoot
+Set-Item Function:Invoke-PnpUtilEnumDrivers -Value $savedPnp
+Set-Item Function:Get-WindowsDriver -Value $savedGwd2
+$env:SystemRoot = $savedSysRoot
+
+# -ExpectedVersion: Blackwell adapter with old 582.53 or empty DriverVersion/InfPath still qualifies when ExpectedVersion is 62x
+$global:typed = @{}
+Put ([pscustomobject]@{ Key = $bw.ClassKey; Name = 'DriverVersion' }) 'String' '32.0.15.8253'
+Check (-not (Test-HagsNeeded @($bw))) 'Blackwell 582.53 without ExpectedVersion should not qualify'
+Check (Test-HagsNeeded @($bw) -ExpectedVersion '621.40') 'Blackwell with stale 582.53 DriverVersion did not qualify with -ExpectedVersion 621.40'
+$global:typed = @{}
+Check (Test-HagsNeeded @($bw) -ExpectedVersion '621.40') 'Blackwell with empty DriverVersion/InfPath did not qualify with -ExpectedVersion 621.40'
+Check (-not (Test-HagsNeeded @($ada, $amp) -ExpectedVersion '621.40')) 'Ada/Ampere should not qualify even with -ExpectedVersion 621.40'
+Check (-not (Test-HagsNeeded @($bw) -ExpectedVersion '582.53')) 'Blackwell with empty DriverVersion should not qualify with -ExpectedVersion 582.53'
 # Test-AmpereOnlyDevices and Invoke-GspApply Ampere-only skip + -ForcePatch override:
 $amp1 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2204&SUBSYS_000010DE\0'; FriendlyName = 'NVIDIA RTX A6000'; Status = 'OK' }
 $amp2 = [pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_25B6&SUBSYS_000010DE\1'; FriendlyName = 'NVIDIA A16'; Status = 'OK' }

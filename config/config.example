@@ -119,10 +119,11 @@ tensor_fp32=on
 # Set mig=off to opt out.
 mig=on
 #
-# openc_scheduler: replace binary scheduler edit with open-C cprm-nostall-nvc.patch
-# scheduler patch (on|off). Defaults to on; set openc_scheduler=off to fall back
-# to the legacy binary scheduler patch.
-openc_scheduler=on
+# openc_scheduler: use open-C cprm-nostall-nvc.patch instead of the default
+# zero-timer binary scheduler (nopmudis) patch in nv-kernel.o_binary (on|off).
+# Defaults to off; set openc_scheduler=on (or pass --openc-scheduler on) to
+# opt into the open-C handler.
+openc_scheduler=off
 #
 # msix: reveal the hidden MSI-X capability, the interrupt mechanism of the
 # card (on|off). It applies to Ampere and Ada cards, which hide MSI-X on their

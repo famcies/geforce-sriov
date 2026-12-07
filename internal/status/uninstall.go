@@ -230,10 +230,11 @@ func RunUninstall(ctx context.Context, h sys.Host, opts UninstallOptions, stdout
 		}
 	}
 
-	// 8. Remove kernel hooks.
+	// 8. Remove kernel hooks and managed libvirt QEMU hooks.
 	for _, hp := range kernelHooksToRemove {
 		removeIfPresent(h, rootRel(h, hp), opts.DryRun, stdout)
 	}
+	removeManagedLibvirtHooks(h, opts.DryRun, stdout, stderr)
 
 	// 8b. Revert any active host libcuda cross-generation P2P patch BEFORE restoring host libs
 	// so RestoreHostLibs sees the original stock SHA-256 cleanly.
@@ -513,6 +514,19 @@ func refreshInitramfs(ctx context.Context, h sys.Host, kernels []string, dryRun 
 		return
 	}
 
+	if _, err := h.LookPath("limine-mkinitcpio"); err == nil {
+		if dryRun {
+			fmt.Fprintln(stdout, "[dry-run] would run limine-mkinitcpio")
+			return
+		}
+		if res, rerr := h.Run(ctx, "limine-mkinitcpio"); rerr != nil || res.ExitCode != 0 {
+			fmt.Fprintf(stderr, "geforce-sriov uninstall: warning: limine-mkinitcpio failed: %v (%s)\n", rerr, strings.TrimSpace(res.Stderr))
+		} else {
+			fmt.Fprintln(stdout, "Refreshed initramfs (limine-mkinitcpio).")
+		}
+		return
+	}
+
 	if _, err := h.LookPath("mkinitcpio"); err == nil {
 		if dryRun {
 			fmt.Fprintln(stdout, "[dry-run] would run mkinitcpio -P")
@@ -775,6 +789,26 @@ func removeIfPresent(h sys.Host, fullPath string, dryRun bool, stdout io.Writer)
 		return
 	}
 	_ = h.Remove(fullPath)
+}
+
+func removeManagedLibvirtHooks(h sys.Host, dryRun bool, stdout, stderr io.Writer) {
+	for _, hookPath := range []string{vm.LibvirtHookDropIn, vm.LibvirtHookMainPath} {
+		fullPath := rootRel(h, hookPath)
+		data, err := h.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		if !strings.Contains(string(data), vm.LibvirtHookMarker) {
+			continue
+		}
+		if dryRun {
+			fmt.Fprintf(stdout, "[dry-run] would remove %s\n", fullPath)
+			continue
+		}
+		if err := h.Remove(fullPath); err != nil {
+			fmt.Fprintf(stderr, "geforce-sriov uninstall: warning: remove %s: %v\n", hookPath, err)
+		}
+	}
 }
 
 func removeGuestToolsISOAndRecord(ctx context.Context, h sys.Host, backend vm.Backend, dryRun bool, stdout, stderr io.Writer) {

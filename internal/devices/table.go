@@ -9,7 +9,7 @@ import (
 // Constants shared with include/gs_devices.h and include/gs_majors.h
 // (verified by TestParityWithCHeader).
 const (
-	Version          = "0.6.2"
+	Version          = "0.6.3"
 	VendorNVIDIA     = 0x10de
 	DefaultVFs       = 4
 	VFsMax           = 32

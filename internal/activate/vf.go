@@ -87,13 +87,17 @@ func ListVFs(host sys.Host, pf devices.BDF) []devices.BDF {
 }
 
 // IsVFActiveInVM enforces Hard Safety Refusal #3: detects whether vf is currently bound to
-// vfio-pci or held by a live QEMU process (never reset or retype an active VF!).
+// vfio-pci or held by a live QEMU process (matching full BDF, short BDF, or any child mdev
+// UUID in /proc/*/cmdline). Never reset or retype an active VF!
 func IsVFActiveInVM(host sys.Host, vf devices.BDF) (bool, string) {
 	vfStr := vf.String()
+	vfShort := fmt.Sprintf("%02x:%02x.%x", vf.Bus, vf.Slot, vf.Func)
 	devDir := host.SysfsPath("bus", "pci", "devices", vfStr)
 	if drv := readDriverName(host, devDir); drv == "vfio-pci" {
 		return true, fmt.Sprintf("VF %s is bound to vfio-pci (active VM)", vfStr)
 	}
+
+	childMdevs := listVFChildMdevUUIDs(host, devDir)
 
 	// Check live QEMU command lines under /proc/<pid>/cmdline.
 	if procs, err := host.ReadDir(host.ProcPath()); err == nil {
@@ -106,12 +110,108 @@ func IsVFActiveInVM(host sys.Host, vf devices.BDF) (bool, string) {
 				continue
 			}
 			cmd := strings.ReplaceAll(string(raw), "\x00", " ")
-			if strings.Contains(cmd, "qemu") && strings.Contains(cmd, vfStr) {
+			if !strings.Contains(cmd, "qemu") {
+				continue
+			}
+			if cmdlineMatchesBDF(cmd, vfStr, vfShort, vf.Domain) {
 				return true, fmt.Sprintf("VF %s is held by running QEMU process pid %s", vfStr, de.Name())
+			}
+			for _, uuid := range childMdevs {
+				if strings.Contains(cmd, uuid) {
+					return true, fmt.Sprintf("VF %s (mdev %s) is held by running QEMU process pid %s", vfStr, uuid, de.Name())
+				}
 			}
 		}
 	}
 	return false, ""
+}
+
+// cmdlineMatchesBDF reports whether cmd contains fullBDF (e.g. "0000:2b:00.2") or,
+// for domain 0, an unambiguous short BDF (e.g. "host=2b:00.2") that is not part of a
+// different PCI domain like "0001:2b:00.2".
+func cmdlineMatchesBDF(cmd, fullBDF, shortBDF string, domain uint32) bool {
+	if strings.Contains(cmd, fullBDF) {
+		return true
+	}
+	if domain != 0 {
+		return false
+	}
+	for start := 0; start < len(cmd); {
+		idx := strings.Index(cmd[start:], shortBDF)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(shortBDF)
+		prevOK := pos == 0 || isShortBDFPrevDelimiter(cmd[pos-1])
+		nextOK := end == len(cmd) || isShortBDFNextDelimiter(cmd[end])
+		if prevOK && nextOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func isShortBDFPrevDelimiter(c byte) bool {
+	// Deliberately excludes ':' and hex digits so "0001:2b:00.2" cannot match "0000:2b:00.2".
+	return c == ' ' || c == '\t' || c == '=' || c == ',' || c == '/'
+}
+
+func isShortBDFNextDelimiter(c byte) bool {
+	return c == ' ' || c == '\t' || c == ',' || c == '/' || c == '\n' || c == '\r'
+}
+
+// listVFChildMdevUUIDs discovers active mediated device UUIDs attached to a VF via
+// `<vf>/mdev_supported_types/*/devices/<uuid>` and direct `<vf>/<uuid>` entries.
+func listVFChildMdevUUIDs(host sys.Host, devDir string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(name string) {
+		if isUUIDString(name) && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+
+	typesDir := filepath.Join(devDir, "mdev_supported_types")
+	if typeEntries, err := host.ReadDir(typesDir); err == nil {
+		for _, te := range typeEntries {
+			devEntries, err := host.ReadDir(filepath.Join(typesDir, te.Name(), "devices"))
+			if err != nil {
+				continue
+			}
+			for _, de := range devEntries {
+				add(de.Name())
+			}
+		}
+	}
+
+	if vfEntries, err := host.ReadDir(devDir); err == nil {
+		for _, e := range vfEntries {
+			add(e.Name())
+		}
+	}
+	return out
+}
+
+func isUUIDString(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // isPVEReserved reports whether Proxmox has reserved vf in pci-id-reservations.
@@ -148,54 +248,45 @@ func enableCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, cards
 	return loadKernelModule(ctx, host, "nvidia_vgpu_vfio", nil, opts)
 }
 
+func useCustomSRIOVManage(cfg config.Config) bool {
+	return cfg.SRIOVManage != "" && cfg.SRIOVManage != config.DefaultSRIOVTool
+}
+
 func enableCardVFs(ctx context.Context, host sys.Host, cfg config.Config, card *CardInfo, wantVFs int, opts Options) error {
 	if card.NumVFs > 0 {
 		opts.logf("%s: %d VF(s) already enabled; skipping VF enable", card.BDF, card.NumVFs)
+		if opts.DryRun {
+			return nil
+		}
+		if !useCustomSRIOVManage(cfg) {
+			if err := ensureCardAndVFsBoundToNvidia(host, card, opts); err != nil {
+				return err
+			}
+		}
+		reprobeCompanions(host, *card, opts)
 		return nil
 	}
 	if opts.DryRun {
-		opts.logf("[dry-run] %s: would enable %d VF(s) via %s -e %s", card.BDF, wantVFs, sriovManageTool(cfg), card.BDF)
+		if useCustomSRIOVManage(cfg) {
+			opts.logf("[dry-run] %s: would enable %d VF(s) via %s -e %s", card.BDF, wantVFs, cfg.SRIOVManage, card.BDF)
+		} else {
+			opts.logf("[dry-run] %s: would enable %d VF(s) natively via pci-pf-stub", card.BDF, wantVFs)
+		}
 		return nil
 	}
 
-	if card.Driver != "nvidia" {
-		return exitErr(ExitRefused, "%s: bound to %q, not nvidia (load NVIDIA host driver first)", card.BDF, card.Driver)
-	}
-
-	tool := sriovManageTool(cfg)
-	_, toolErr := host.Stat(rootRel(host, tool))
-
 	extendTimeout(host, opts.EnableRetryWait+opts.VFBindWait)
 
-	if toolErr == nil {
-		// Primary path: NVIDIA's sriov-manage -e <bdf> with bounded retry on unbindLock contention.
-		deadline := host.Now().Add(opts.EnableRetryWait)
-		for tries := 1; ; tries++ {
-			opts.logf("%s -e %s", tool, card.BDF)
-			res, err := host.Run(ctx, tool, "-e", card.BDF.String())
-			*card = InspectCard(host, card.BDF)
-			if err == nil && res.ExitCode == 0 {
-				break
-			}
-			if card.NumVFs > 0 || card.Driver != "nvidia" {
-				break
-			}
-			if !host.Now().Before(deadline) {
-				return exitErr(ExitFail, "%s: %s -e failed after %d attempt(s): %s",
-					card.BDF, tool, tries, strings.TrimSpace(res.Stderr))
-			}
-			host.Sleep(opts.PollInterval)
+	if useCustomSRIOVManage(cfg) {
+		if card.Driver != "nvidia" {
+			return exitErr(ExitRefused, "%s: bound to %q, not nvidia (load NVIDIA host driver first)", card.BDF, card.Driver)
+		}
+		if err := enableCardVFsExternal(ctx, host, cfg.SRIOVManage, card, wantVFs, opts); err != nil {
+			return err
 		}
 	} else {
-		// Fallback path when sriov-manage is absent: write sriov_numvfs directly.
-		n := wantVFs
-		if card.TotalVFs > 0 && n > card.TotalVFs {
-			n = card.TotalVFs
-		}
-		numvfsPath := host.SysfsPath("bus", "pci", "devices", card.BDF.String(), "sriov_numvfs")
-		opts.logf("%s: sriov-manage not found; writing %d to sriov_numvfs", card.BDF, n)
-		if err := host.WriteFile(numvfsPath, []byte(strconv.Itoa(n)), 0o644); err != nil {
-			return exitErr(ExitFail, "%s: writing sriov_numvfs=%d failed: %v", card.BDF, n, err)
+		if err := enableCardVFsNative(ctx, host, card, wantVFs, opts); err != nil {
+			return err
 		}
 	}
 
@@ -218,6 +309,293 @@ func enableCardVFs(ctx context.Context, host sys.Host, cfg config.Config, card *
 	return nil
 }
 
+func enableCardVFsExternal(ctx context.Context, host sys.Host, tool string, card *CardInfo, wantVFs int, opts Options) error {
+	_, toolErr := host.Stat(rootRel(host, tool))
+	if toolErr == nil {
+		// Explicit custom sriov_manage override with bounded retry on unbindLock contention.
+		deadline := host.Now().Add(opts.EnableRetryWait)
+		for tries := 1; ; tries++ {
+			opts.logf("%s -e %s", tool, card.BDF)
+			res, err := host.Run(ctx, tool, "-e", card.BDF.String())
+			*card = InspectCard(host, card.BDF)
+			if err == nil && res.ExitCode == 0 {
+				return nil
+			}
+			if card.NumVFs > 0 || card.Driver != "nvidia" {
+				return nil
+			}
+			if !host.Now().Before(deadline) {
+				return exitErr(ExitFail, "%s: %s -e failed after %d attempt(s): %s",
+					card.BDF, tool, tries, strings.TrimSpace(res.Stderr))
+			}
+			host.Sleep(opts.PollInterval)
+		}
+	}
+
+	// Fallback if custom sriov_manage path is absent: write sriov_numvfs directly.
+	n := resolveEnableVFCount(host, card, wantVFs)
+	numvfsPath := host.SysfsPath("bus", "pci", "devices", card.BDF.String(), "sriov_numvfs")
+	opts.logf("%s: %s not found; writing %d to sriov_numvfs", card.BDF, tool, n)
+	if err := host.WriteFile(numvfsPath, []byte(strconv.Itoa(n)), 0o644); err != nil {
+		return exitErr(ExitFail, "%s: writing sriov_numvfs=%d failed: %v", card.BDF, n, err)
+	}
+	return nil
+}
+
+func resolveEnableVFCount(host sys.Host, card *CardInfo, wantVFs int) int {
+	pfDir := host.SysfsPath("bus", "pci", "devices", card.BDF.String())
+	totalVFs := card.TotalVFs
+	if v, ok := readUintAttr(host, pfDir, "sriov_totalvfs"); ok && v > 0 {
+		totalVFs = int(v)
+	}
+	if totalVFs > 0 {
+		if wantVFs > 0 && wantVFs < totalVFs {
+			return wantVFs
+		}
+		return totalVFs
+	}
+	return wantVFs
+}
+
+// enableCardVFsNative enables SR-IOV VFs directly through pci-pf-stub and sysfs
+// without invoking NVIDIA's sriov-manage shell script, so sibling companion
+// functions (such as .1 HDMI audio) are never unbound or raced during enable.
+func enableCardVFsNative(ctx context.Context, host sys.Host, card *CardInfo, wantVFs int, opts Options) error {
+	pfStr := card.BDF.String()
+	pfDir := host.SysfsPath("bus", "pci", "devices", pfStr)
+	pfStubDir := host.SysfsPath("bus", "pci", "drivers", "pci-pf-stub")
+	nvidiaDrvDir := host.SysfsPath("bus", "pci", "drivers", "nvidia")
+
+	if card.Driver != "" && card.Driver != "nvidia" && card.Driver != "pci-pf-stub" {
+		return exitErr(ExitRefused, "%s: bound to %q, not nvidia (load NVIDIA host driver first)", card.BDF, card.Driver)
+	}
+	if card.Driver == "" {
+		if _, err := host.Stat(nvidiaDrvDir); err != nil {
+			return exitErr(ExitRefused, "%s: bound to %q, not nvidia (load NVIDIA host driver first)", card.BDF, card.Driver)
+		}
+	}
+
+	// 2. Ensure pci-pf-stub driver is available.
+	if _, err := host.Stat(pfStubDir); err != nil {
+		res, merr := host.Run(ctx, "modprobe", "pci-pf-stub")
+		if merr != nil || res.ExitCode != 0 {
+			return exitErr(ExitFail, "%s: modprobe pci-pf-stub failed: %v (%s)", card.BDF, merr, strings.TrimSpace(res.Stderr))
+		}
+		if _, err := host.Stat(pfStubDir); err != nil {
+			return exitErr(ExitFail, "%s: pci-pf-stub driver sysfs path %s missing after modprobe", card.BDF, pfStubDir)
+		}
+	}
+
+	// 3. If PF is bound to nvidia: pause nvidia-xid-logd if active, acquire unbindLock, unbind PF.
+	stoppedXidLogd := false
+	restartXidLogd := func() {
+		if stoppedXidLogd {
+			stoppedXidLogd = false
+			_, _ = host.Run(ctx, "systemctl", "start", "nvidia-xid-logd.service")
+		}
+	}
+	defer restartXidLogd()
+
+	if readDriverName(host, pfDir) == "nvidia" {
+		if active, err := host.IsUnitActive(ctx, "nvidia-xid-logd.service"); err == nil && active {
+			if res, err := host.Run(ctx, "systemctl", "stop", "nvidia-xid-logd.service"); err == nil && res.ExitCode == 0 {
+				stoppedXidLogd = true
+			}
+		}
+
+		unbindLockPath := host.ProcPath("driver", "nvidia", "gpus", pfStr, "unbindLock")
+		if _, err := host.Stat(unbindLockPath); err == nil {
+			deadline := host.Now().Add(opts.EnableRetryWait)
+			locked := false
+			var lastVal string
+			var lastErr error
+			for {
+				lastErr = host.WriteFile(unbindLockPath, []byte("1"), 0o644)
+				if lastErr == nil {
+					if val, rerr := sys.ReadTrimmed(host, unbindLockPath); rerr == nil && val == "1" {
+						locked = true
+						break
+					} else {
+						lastVal = val
+						lastErr = rerr
+					}
+				}
+				if !host.Now().Before(deadline) {
+					break
+				}
+				host.Sleep(opts.PollInterval)
+			}
+			if !locked {
+				return exitErr(ExitFail, "%s: failed to acquire nvidia unbindLock (%s readback=%q, err=%v)",
+					card.BDF, unbindLockPath, lastVal, lastErr)
+			}
+		}
+
+		if err := host.WriteFile(filepath.Join(nvidiaDrvDir, "unbind"), []byte(pfStr), 0o644); err != nil {
+			return exitErr(ExitFail, "%s: failed to unbind PF from nvidia: %v", card.BDF, err)
+		}
+	}
+
+	// 4. Bind PF to pci-pf-stub via driver_override (falling back to new_id).
+	overridePath := filepath.Join(pfDir, "driver_override")
+	clearOverride := func() {
+		if _, err := host.Stat(overridePath); err == nil {
+			_ = host.WriteFile(overridePath, []byte("\n"), 0o644)
+		}
+	}
+	usedNewID := false
+	idPair := fmt.Sprintf("%04x %04x", card.Vendor, card.DeviceID)
+	cleanupPFStub := func() {
+		if readDriverName(host, pfDir) == "pci-pf-stub" {
+			_ = host.WriteFile(filepath.Join(pfStubDir, "unbind"), []byte(pfStr), 0o644)
+		}
+		clearOverride()
+		if usedNewID {
+			usedNewID = false
+			_ = host.WriteFile(filepath.Join(pfStubDir, "remove_id"), []byte(idPair), 0o644)
+		}
+	}
+
+	if readDriverName(host, pfDir) != "pci-pf-stub" {
+		if _, err := host.Stat(overridePath); err == nil {
+			if err := host.WriteFile(overridePath, []byte("pci-pf-stub\n"), 0o644); err == nil {
+				_ = host.WriteFile(host.SysfsPath("bus", "pci", "drivers_probe"), []byte(pfStr), 0o644)
+				if readDriverName(host, pfDir) != "pci-pf-stub" {
+					_ = host.WriteFile(filepath.Join(pfStubDir, "bind"), []byte(pfStr), 0o644)
+				}
+			}
+		}
+		if readDriverName(host, pfDir) != "pci-pf-stub" {
+			clearOverride()
+			if err := host.WriteFile(filepath.Join(pfStubDir, "new_id"), []byte(idPair), 0o644); err == nil {
+				usedNewID = true
+			}
+			if readDriverName(host, pfDir) != "pci-pf-stub" {
+				_ = host.WriteFile(filepath.Join(pfStubDir, "bind"), []byte(pfStr), 0o644)
+			}
+		}
+		if readDriverName(host, pfDir) != "pci-pf-stub" {
+			cleanupPFStub()
+			_ = bindPCIDeviceToDriver(host, card.BDF, "nvidia")
+			return exitErr(ExitFail, "%s: failed to bind PF to pci-pf-stub (driver=%q)", card.BDF, readDriverName(host, pfDir))
+		}
+	}
+
+	// 5. Brief settle, then write sriov_numvfs.
+	if opts.VFSettleWait > 0 {
+		host.Sleep(opts.VFSettleWait)
+	}
+	n := resolveEnableVFCount(host, card, wantVFs)
+	if n <= 0 {
+		cleanupPFStub()
+		_ = bindPCIDeviceToDriver(host, card.BDF, "nvidia")
+		return exitErr(ExitFail, "%s: cannot enable %d VFs (sriov_totalvfs=%d)", card.BDF, n, card.TotalVFs)
+	}
+	opts.logf("%s: enabling %d VF(s) natively via pci-pf-stub", card.BDF, n)
+	if err := host.WriteFile(filepath.Join(pfDir, "sriov_numvfs"), []byte(strconv.Itoa(n)), 0o644); err != nil {
+		cleanupPFStub()
+		_ = bindPCIDeviceToDriver(host, card.BDF, "nvidia")
+		return exitErr(ExitFail, "%s: writing sriov_numvfs=%d failed: %v", card.BDF, n, err)
+	}
+
+	// 6. Unbind PF from pci-pf-stub, clear driver_override, and restore remove_id if used.
+	if readDriverName(host, pfDir) == "pci-pf-stub" {
+		if err := host.WriteFile(filepath.Join(pfStubDir, "unbind"), []byte(pfStr), 0o644); err != nil {
+			clearOverride()
+			if usedNewID {
+				_ = host.WriteFile(filepath.Join(pfStubDir, "remove_id"), []byte(idPair), 0o644)
+			}
+			return exitErr(ExitFail, "%s: failed to unbind PF from pci-pf-stub: %v", card.BDF, err)
+		}
+	}
+	clearOverride()
+	if usedNewID {
+		usedNewID = false
+		_ = host.WriteFile(filepath.Join(pfStubDir, "remove_id"), []byte(idPair), 0o644)
+	}
+
+	// 7. Bind ONLY virtfn* VFs to nvidia; never touch .1 HDMI audio or any sibling function.
+	for _, vf := range ListVFs(host, card.BDF) {
+		if err := ensureDeviceBoundToNvidia(host, vf); err != nil {
+			return exitErr(ExitFail, "%s: bind VF %s to nvidia failed: %v", card.BDF, vf, err)
+		}
+	}
+
+	// 8. Bind PF back to nvidia.
+	if err := bindPCIDeviceToDriver(host, card.BDF, "nvidia"); err != nil {
+		return exitErr(ExitFail, "%s: failed to bind PF back to nvidia: %v", card.BDF, err)
+	}
+
+	// 9. Best-effort persistence mode and restore nvidia-xid-logd if we stopped it.
+	if _, err := host.LookPath("nvidia-smi"); err == nil {
+		_, _ = host.Run(ctx, "nvidia-smi", "-pm", "1")
+	}
+	restartXidLogd()
+	return nil
+}
+
+func ensureCardAndVFsBoundToNvidia(host sys.Host, card *CardInfo, opts Options) error {
+	for _, vf := range ListVFs(host, card.BDF) {
+		if active, _ := IsVFActiveInVM(host, vf); active {
+			continue
+		}
+		if err := ensureDeviceBoundToNvidia(host, vf); err != nil {
+			return exitErr(ExitFail, "%s: bind VF %s to nvidia failed: %v", card.BDF, vf, err)
+		}
+	}
+	if err := ensureDeviceBoundToNvidia(host, card.BDF); err != nil {
+		return exitErr(ExitFail, "%s: bind PF to nvidia failed: %v", card.BDF, err)
+	}
+	*card = InspectCard(host, card.BDF)
+	return nil
+}
+
+func ensureDeviceBoundToNvidia(host sys.Host, bdf devices.BDF) error {
+	bdfStr := bdf.String()
+	devDir := host.SysfsPath("bus", "pci", "devices", bdfStr)
+	drv := readDriverName(host, devDir)
+	if drv == "nvidia" {
+		return nil
+	}
+	if drv != "" {
+		if err := host.WriteFile(host.SysfsPath("bus", "pci", "drivers", drv, "unbind"), []byte(bdfStr), 0o644); err != nil {
+			return err
+		}
+	}
+	return bindPCIDeviceToDriver(host, bdf, "nvidia")
+}
+
+func bindPCIDeviceToDriver(host sys.Host, bdf devices.BDF, drv string) error {
+	bdfStr := bdf.String()
+	devDir := host.SysfsPath("bus", "pci", "devices", bdfStr)
+	if readDriverName(host, devDir) == drv {
+		return nil
+	}
+	overridePath := filepath.Join(devDir, "driver_override")
+	if _, err := host.Stat(overridePath); err == nil {
+		if err := host.WriteFile(overridePath, []byte(drv+"\n"), 0o644); err == nil {
+			_ = host.WriteFile(host.SysfsPath("bus", "pci", "drivers_probe"), []byte(bdfStr), 0o644)
+			_ = host.WriteFile(overridePath, []byte("\n"), 0o644)
+			if readDriverName(host, devDir) == drv {
+				return nil
+			}
+		} else {
+			_ = host.WriteFile(overridePath, []byte("\n"), 0o644)
+		}
+	}
+	bindPath := host.SysfsPath("bus", "pci", "drivers", drv, "bind")
+	if err := host.WriteFile(bindPath, []byte(bdfStr), 0o644); err != nil {
+		if readDriverName(host, devDir) == drv {
+			return nil
+		}
+		return err
+	}
+	if _, err := host.Stat(overridePath); err == nil {
+		_ = host.WriteFile(overridePath, []byte("\n"), 0o644)
+	}
+	return nil
+}
+
 func allVFsBoundToNvidia(host sys.Host, pf devices.BDF, want int) bool {
 	vfs := ListVFs(host, pf)
 	if len(vfs) < want {
@@ -232,18 +610,12 @@ func allVFsBoundToNvidia(host sys.Host, pf devices.BDF, want int) bool {
 	return true
 }
 
-func sriovManageTool(cfg config.Config) string {
-	if cfg.SRIOVManage != "" {
-		return cfg.SRIOVManage
-	}
-	return config.DefaultSRIOVTool
-}
-
 // configureCardsVFs runs post-daemon VF configuration: live default_vgpu_params
 // sync, power gate, type readiness, live scheduler, mixed-size mode, type
 // assignment, vgpu_params, and Proxmox keeper watch.
 func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, cards []CardInfo, opts Options) error {
 	syncDefaultVGPUParams(host, cfg, opts)
+	libvirtTypes := scanLibvirtVFTypes(host)
 
 	for _, c := range cards {
 		vfTypes := cfg.VFTypesFor(c.BDF)
@@ -304,6 +676,11 @@ func configureCardsVFs(ctx context.Context, host sys.Host, cfg config.Config, ca
 					continue
 				}
 				wantType := expectedVFType(cfg, c.BDF, idx)
+				if wantType == 0 {
+					if lt := libvirtTypes[vf]; lt > 0 {
+						wantType = lt
+					}
+				}
 				if wantType == 0 {
 					// Even if type is unset (e.g. Proxmox sets at VM start), apply vgpu_params if already typed.
 					if len(cardParams) > 0 && readVFCurrentType(host, vf) > 0 {

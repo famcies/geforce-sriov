@@ -129,14 +129,14 @@ func TestCLIVersionHelpAndDevices(t *testing.T) {
 		}
 	}
 
-	// O1: status --help and report --help both document [--windows-vm VMID].
+	// O1: status --help and report --help both document [--windows-vm ID|NAME].
 	for _, cmd := range []string{"status", "report"} {
 		out.Reset()
 		if rc := run(context.Background(), h, p, []string{cmd, "--help"}, strings.NewReader(""), &out, &errBuf); rc != status.ExitOK {
 			t.Fatalf("%s --help rc=%d", cmd, rc)
 		}
-		if !strings.Contains(out.String(), "[--windows-vm VMID]") {
-			t.Errorf("O1: %s --help missing [--windows-vm VMID]:\n%s", cmd, out.String())
+		if !strings.Contains(out.String(), "[--windows-vm ID|NAME]") {
+			t.Errorf("O1: %s --help missing [--windows-vm ID|NAME]:\n%s", cmd, out.String())
 		}
 	}
 
@@ -242,8 +242,10 @@ func TestBootHealGuard(t *testing.T) {
 		h.AddFile("/usr/src/nvidia-620.70.04/Kbuild", "obj-m := nvidia.o\n")
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-kernel.o_binary", "fake-elf-object")
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
 		h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 		h.AddFile("/proc/modules", "")
 
@@ -313,8 +315,10 @@ func TestBootHealGuard(t *testing.T) {
 		h.AddFile("/usr/src/nvidia-620.70.04/Kbuild", "obj-m := nvidia.o\n")
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-kernel.o_binary", "fake-elf-object")
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
 		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
+		h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
 		h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 		h.AddFile("/proc/modules", "")
 		h.AddFile("/etc/modprobe.d/geforce-sriov-nvidia.conf", driver.NvidiaCPUModprobeLine)
@@ -329,6 +333,43 @@ func TestBootHealGuard(t *testing.T) {
 </vgpuconfig>`)
 		h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_totalvfs", "4\n")
 		h.AddFile("/sys/bus/pci/devices/0000:03:00.0/sriov_numvfs", "0\n")
+		h.AddFile("/sys/bus/pci/devices/0000:03:00.0/driver_override", "\n")
+		h.AddFile("/sys/bus/pci/drivers/nvidia/bind", "")
+		h.AddFile("/sys/bus/pci/drivers/nvidia/unbind", "")
+		h.WriteHook = func(resolvedPath string, data []byte) error {
+			val := strings.TrimSpace(string(data))
+			if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/unbind") {
+				if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+					_ = h.Remove(filepath.Join(real, "driver"))
+				}
+				return nil
+			}
+			if strings.HasPrefix(resolvedPath, "/sys/bus/pci/drivers/") && strings.HasSuffix(resolvedPath, "/bind") {
+				drv := filepath.Base(filepath.Dir(resolvedPath))
+				if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+					h.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+drv)
+				}
+				return nil
+			}
+			if resolvedPath == "/sys/bus/pci/drivers_probe" {
+				if real, err := h.Realpath("/sys/bus/pci/devices/" + val); err == nil {
+					if ov, err := sys.ReadTrimmed(h, filepath.Join(real, "driver_override")); err == nil && ov != "" {
+						h.AddSymlink(filepath.Join(real, "driver"), "/sys/bus/pci/drivers/"+ov)
+					}
+				}
+				return nil
+			}
+			if strings.HasSuffix(resolvedPath, "/sriov_numvfs") && val == "4" {
+				for i, vf := range []string{"0000:03:00.4", "0000:03:00.5", "0000:03:00.6", "0000:03:00.7"} {
+					h.AddFile("/sys/bus/pci/devices/"+vf+"/vendor", "0x10de\n")
+					h.AddFile("/sys/bus/pci/devices/"+vf+"/device", "0x2684\n")
+					h.AddFile("/sys/bus/pci/devices/"+vf+"/driver_override", "\n")
+					h.AddSymlink("/sys/bus/pci/devices/"+vf+"/physfn", "/sys/bus/pci/devices/0000:03:00.0")
+					h.AddSymlink("/sys/bus/pci/devices/0000:03:00.0/virtfn"+string(rune('0'+i)), "/sys/bus/pci/devices/"+vf)
+				}
+			}
+			return nil
+		}
 		h.AddFile("/sys/module/geforce_sriov/refcnt", "0\n")
 		h.AddFile("/sys/module/geforce_sriov/parameters/bdfs", "0000:03:00.0\n")
 		h.AddFile("/sys/module/geforce_sriov/parameters/vfs", "4\n")
@@ -354,6 +395,10 @@ func TestBootHealGuard(t *testing.T) {
 			case "modprobe":
 				if len(args) > 0 {
 					h.AddFile("/sys/module/"+args[0]+"/refcnt", "0\n")
+					if args[0] == "pci-pf-stub" {
+						h.AddFile("/sys/bus/pci/drivers/pci-pf-stub/bind", "")
+						h.AddFile("/sys/bus/pci/drivers/pci-pf-stub/unbind", "")
+					}
 					if args[0] == "nvidia" {
 						h.AddSymlink("/sys/bus/pci/devices/0000:03:00.0/driver", "/sys/bus/pci/drivers/nvidia")
 					}
@@ -447,6 +492,19 @@ int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_t
 #endif
 `
 
+const fakeMainVGPUVFIOPciCoreC = `int nv_vfio_pci_get_device_state(struct vfio_device *core_vdev,
+                             enum vfio_device_mig_state *curr_state)
+{
+    vgpu_dev_t *vgpu_dev = nv_vfio_pci_get_vgpu(core_vdev);
+    if (!vgpu_dev)
+        return -EINVAL;
+
+    *curr_state = vgpu_dev->migration_info.vfio_device_state;
+
+    return 0;
+}
+`
+
 const fakeMainNVC = "" +
 	"\n" +
 	"static irqreturn_t   nvidia_isr_common_bh   (void *);\n" +
@@ -456,6 +514,12 @@ const fakeMainNVC = "" +
 	"\n" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
+	"\n" +
+	"    nv_drivers_exit();\n" +
+	"\n" +
+	"    nv_module_exit(sp);\n" +
+	"\n" +
+	"    nv_caps_imex_exit();\n" +
 	"}\n" +
 	"\n" +
 	"int\n" +
@@ -509,6 +573,50 @@ const fakeMainNVC = "" +
 	"        // set another timeout 1 sec in the future:\n" +
 	"        mod_timer(&nvl->rc_timer.kernel_timer, jiffies + HZ);\n" +
 	"    }\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_suspend(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action,\n" +
+	"    NvBool is_procfs_suspend\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_resume(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_suspend(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    return err;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_resume(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    return err;\n" +
+	"}\n"
+
+const fakeMainNVPciC = "" +
+	"static void\n" +
+	"nv_pci_shutdown(struct pci_dev *pci_dev)\n" +
+	"{\n" +
+	"    nv_linux_state_t *nvl = pci_get_drvdata(pci_dev);\n" +
+	"    if (!nvl || (nvl->pci_dev != pci_dev))\n" +
+	"        return;\n" +
 	"}\n"
 
 func TestRebuildAllAndMissingKernelList(t *testing.T) {
@@ -523,8 +631,10 @@ func TestRebuildAllAndMissingKernelList(t *testing.T) {
 	h.AddFile("/usr/src/nvidia-620.70.04/Kbuild", "obj-m := nvidia.o\n")
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-kernel.o_binary", "fake-elf")
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv.c", fakeMainNVC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/nv-pci.c", fakeMainNVPciC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia/os-interface.c", fakeMainOSInterfaceC)
 	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", fakeMainVGPUVFIOC)
+	h.AddFile("/usr/src/nvidia-620.70.04/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", fakeMainVGPUVFIOPciCoreC)
 	h.AddFile("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so.620.70.04", "stock-plugin")
 	h.AddFile("/proc/modules", "")
 
@@ -546,7 +656,7 @@ func TestRebuildAllAndMissingKernelList(t *testing.T) {
 		LiveMigration:       true,
 		DCUnlocks:           true,
 		HetShortfall:        true,
-		OpenCScheduler:      true,
+		OpenCScheduler:      false,
 		GrCaps:              true,
 		SourcePatchesSHA256: driver.ComputeSourcePatchesHash(config.Default(), "620.70.04", "", nil),
 		P2P:                 config.P2POn,

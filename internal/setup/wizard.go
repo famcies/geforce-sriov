@@ -481,6 +481,9 @@ func buildInitialPlan(h sys.Host, snap HostSnapshot, flags Flags) (*SetupPlan, e
 	if flags.MIGSet {
 		plan.Config.BlackwellMIG = flags.MIG
 	}
+	if flags.OpenCSchedulerSet {
+		plan.Config.OpenCScheduler = flags.OpenCScheduler
+	}
 	if flags.GuestTools != nil {
 		plan.Config.GuestTools = *flags.GuestTools
 	}

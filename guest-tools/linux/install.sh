@@ -15,7 +15,8 @@
 #     the running and staged kernels, dkms, the 32-bit C library, python3) are installed with apt, dnf, zypper or pacman after one
 #     confirmation that lists the packages, and a running desktop is stopped after one confirmation and started again
 #     afterwards. NVIDIA's installer runs with --silent --kernel-module-type=proprietary (NVIDIA's open kernel module
-#     cannot work with this host): it registers the module with DKMS when dkms is installed and puts the 32-bit
+#     cannot work with this host), plus --dkms when dkms is available and --no-install-compat32-libs when 32-bit libc is
+#     unavailable (e.g. Arch without [multilib]): it registers the module with DKMS when dkms is installed and puts the 32-bit
 #     libraries in the folder of the 32-bit C library. An installed open kernel module is replaced with the disc's
 #     driver (the default, also with --yes); without a driver on the disc, or with patch or skip, the run stops (exit 1).
 #     When NVIDIA's installer fails on a kernel header the guest kernel no longer has, the message says which kernel
@@ -37,7 +38,8 @@
 # 2 usage; NVIDIA's installer's exit code when it fails.
 # Test overrides: GS_MODPROBE_DIR, GS_DISC_DIR, GS_PCI_DEVICES_DIR, GS_PCI_IDS,
 # GS_PKG (apt, dnf, zypper, pacman or none), GS_KERNEL, GS_BOOT_DIR, GS_MODULES_DIR, GS_PREREQ_PATH (where the build tools are
-# looked up), GS_SESSION_TYPE, GS_SYSMOD, GS_INSTALLER_LOG, GS_USR_SRC, and those of driver-files.sh.
+# looked up), GS_INITRAMFS_PATH (where initramfs tools are looked up), GS_SESSION_TYPE, GS_SYSMOD, GS_INSTALLER_LOG, GS_USR_SRC,
+# GS_EFIVARS_DIR, and those of driver-files.sh.
 set -u
 PATH=$PATH:/usr/sbin:/sbin   # update-initramfs and ldconfig, also when root's PATH lacks them (Debian's su)
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -49,6 +51,7 @@ bootdir=${GS_BOOT_DIR:-/boot}
 moddir=${GS_MODULES_DIR:-/lib/modules}
 ilog=${GS_INSTALLER_LOG:-/var/log/nvidia-installer.log}
 usrsrc=${GS_USR_SRC:-/usr/src}
+efivars=${GS_EFIVARS_DIR:-/sys/firmware/efi/efivars}
 
 die() { echo "install: $1" >&2; exit "${2:-1}"; }
 usage="usage: install.sh [--yes] [--existing=patch|replace] [--force-patch]   (uninstall: uninstall.sh [--yes] [--keep-driver])"
@@ -102,12 +105,16 @@ yn() {
 }
 
 rebuild_initramfs() {   # a failed rebuild is reported (exit code 1) and the run goes on
-	if command -v update-initramfs >/dev/null 2>&1; then set -- update-initramfs -u -k all
-	elif command -v dracut >/dev/null 2>&1; then set -- dracut -f
-	elif command -v mkinitcpio >/dev/null 2>&1; then set -- mkinitcpio -P
+	ip=${GS_INITRAMFS_PATH:-$PATH}
+	if (PATH=$ip; command -v update-initramfs >/dev/null 2>&1); then set -- update-initramfs -u -k all
+	elif (PATH=$ip; command -v dracut >/dev/null 2>&1); then
+		if (PATH=$ip; dracut --regenerate-all --force); then return 0; fi
+		note "'dracut --regenerate-all --force' failed; falling back to 'dracut -f'."
+		set -- dracut -f
+	elif (PATH=$ip; command -v mkinitcpio >/dev/null 2>&1); then set -- mkinitcpio -P
 	else note "No update-initramfs, dracut or mkinitcpio found: if this guest loads nvidia from an initramfs, rebuild it yourself."; return 0
 	fi
-	"$@" && return 0
+	(PATH=$ip; "$@") && return 0
 	note "'$*' failed: run it again yourself before you restart the VM."
 	add skipped "initramfs rebuild ('$*' failed)"
 	rc=1
@@ -200,6 +207,40 @@ pkg_family() {
 have() { (PATH=${GS_PREREQ_PATH:-$PATH}; command -v "$1") >/dev/null 2>&1; }
 has_libc32() { ldconfig -p 2>/dev/null | awk '$1 == "libc.so.6" && $2 == "(libc6)" { f = 1 } END { exit !f }'; }
 
+has_drm_display_helper() {
+	_kv=$1
+	if command -v modinfo >/dev/null 2>&1 && modinfo -k "$_kv" drm_display_helper >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ -r "$bootdir/config-$_kv" ] && grep -qx 'CONFIG_DRM_DISPLAY_HELPER=y' "$bootdir/config-$_kv" 2>/dev/null; then
+		return 0
+	fi
+	if [ -r "$moddir/$_kv/modules.builtin" ] && grep -q 'drm_display_helper' "$moddir/$_kv/modules.builtin" 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+drm_missing_hint() {
+	note "Warning: kernel $kver is missing the drm_display_helper module (common on minimal or cloud kernels such as linux-kvm)."
+	note "Install a full kernel such as 'linux-generic' (with its 'linux-modules-extra' package), reboot into it, and run install.sh again."
+}
+
+secure_boot_enabled() {
+	[ -d "$efivars" ] || return 1
+	for _sb in "$efivars"/SecureBoot-*; do
+		[ -r "$_sb" ] || continue
+		_byte=$(tail -c 1 -- "$_sb" 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \t\r\n')
+		[ "$_byte" = "01" ] && return 0
+	done
+	return 1
+}
+
+secure_boot_hint() {
+	note "UEFI Secure Boot blocked loading the unsigned NVIDIA kernel module (Required key not available / Key was rejected by service)."
+	note "Either disable Secure Boot in the VM's OVMF/UEFI firmware settings, or sign the module and enroll a Machine Owner Key (MOK) with mokutil (for example /var/lib/dkms/mok.pub), then reboot and run install.sh again."
+}
+
 # target_kernels: deduplicated kernel versions to ensure headers for: running kernel ($kver) first,
 # followed by staged kernels found under ${GS_BOOT_DIR:-/boot}/vmlinuz-*.
 target_kernels() {
@@ -263,11 +304,14 @@ apt_pkg_available() {
 	[ -n "$cand" ] && [ "$cand" != "(none)" ]
 }
 
+no_compat32=0 multilib_noted=0 zypper_no_dkms=0 zypper_dkms_noted=0 drm_unavail=0 drm_unavail_noted=0
+
 # missing_prereqs <driver>: sets miss (what is missing, for people) and pkgs (the packages of $fam that provide it),
-# plus req_miss/staged_miss and req_pkgs/staged_pkgs separating running-kernel/required items from extra staged kernels.
+# plus req_miss/staged_miss/opt_miss and req_pkgs/staged_pkgs separating running-kernel/required items from extra staged kernels.
 # python3 always (the driver file step needs it); with <driver> 1 also what NVIDIA's installer needs.
 missing_prereqs() {
-	miss='' req_miss='' staged_miss='' pkgs='' req_pkgs='' staged_pkgs='' i386=0
+	miss='' req_miss='' staged_miss='' opt_miss='' pkgs='' req_pkgs='' staged_pkgs='' i386=0
+	no_compat32=0 zypper_no_dkms=0 drm_unavail=0
 	add_pkg() {
 		# shellcheck disable=SC2086
 		for _p in $1; do
@@ -292,6 +336,11 @@ missing_prereqs() {
 			case " $req_pkgs $staged_pkgs " in *" $_p "*) ;; *) staged_pkgs="$staged_pkgs $_p" ;; esac
 		done
 	}
+	need_opt() {
+		miss="$miss${miss:+, }$1"
+		opt_miss="$opt_miss${opt_miss:+, }$1"
+		add_pkg "$2"
+	}
 	if ! have python3; then
 		case $fam in pacman) need python3 python ;; *) need python3 python3 ;; esac
 	fi
@@ -309,16 +358,47 @@ missing_prereqs() {
 			need_staged "the headers of staged kernel $kv" "$h"
 		fi
 	done
-	have dkms || need dkms dkms
+	if [ "$fam" = apt ]; then
+		for kv in $(target_kernels); do
+			has_drm_display_helper "$kv" && continue
+			if apt_pkg_available "linux-modules-extra-$kv"; then
+				if [ "$kv" = "$kver" ]; then
+					need "the DRM display helper modules of the running kernel $kv" "linux-modules-extra-$kv"
+				else
+					need_staged "the DRM display helper modules of staged kernel $kv" "linux-modules-extra-$kv"
+				fi
+			elif [ "$kv" = "$kver" ]; then
+				drm_unavail=1
+			fi
+		done
+	fi
+	if ! have dkms; then
+		if [ "$fam" = zypper ] && ! zypper --non-interactive se -x dkms >/dev/null 2>&1; then
+			zypper_no_dkms=1
+		else
+			need dkms dkms
+		fi
+	fi
 	if ! has_libc32; then
 		case $fam in
-		apt) h='libc6:i386'; dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386 || i386=1 ;;
-		dnf) h=glibc.i686 ;;
-		zypper) h=glibc-32bit ;;
-		pacman) h=lib32-glibc ;;
-		*) h=- ;;
+		apt)
+			dpkg --print-foreign-architectures 2>/dev/null | grep -qx i386 || i386=1
+			need "the 32-bit C library (for 32-bit programs)" 'libc6:i386' ;;
+		dnf) need "the 32-bit C library (for 32-bit programs)" glibc.i686 ;;
+		zypper) need "the 32-bit C library (for 32-bit programs)" glibc-32bit ;;
+		pacman)
+			if pacman -Si lib32-glibc >/dev/null 2>&1; then
+				need "the 32-bit C library (for 32-bit programs)" lib32-glibc
+			else
+				no_compat32=1
+			fi ;;
+		*) need "the 32-bit C library (for 32-bit programs)" - ;;
 		esac
-		need "the 32-bit C library (for 32-bit programs)" "$h"
+	fi
+	if [ "$fam" = dnf ] && ! rpm -q elfutils-libelf-devel >/dev/null 2>&1; then
+		if dnf info elfutils-libelf-devel >/dev/null 2>&1; then
+			need_opt "ELF library development headers (for kernel module builds)" elfutils-libelf-devel
+		fi
 	fi
 }
 
@@ -359,14 +439,31 @@ pm_install() {
 # prerequisites <driver>: 0 when nothing is missing or the missing packages were installed after one confirmation.
 prerequisites() {
 	missing_prereqs "$1"
+	if [ "$drm_unavail" = 1 ] && [ "$drm_unavail_noted" = 0 ]; then
+		drm_unavail_noted=1
+		drm_missing_hint
+		add notes "kernel $kver lacks drm_display_helper and linux-modules-extra-$kver is unavailable: install linux-generic (with linux-modules-extra) and reboot"
+	fi
+	if [ "$zypper_no_dkms" = 1 ] && [ "$zypper_dkms_noted" = 0 ]; then
+		zypper_dkms_noted=1
+		note "Warning: dkms is unavailable in configured zypper repositories; continuing without DKMS."
+		add notes "dkms is unavailable in configured zypper repositories; continued without DKMS"
+	fi
+	if [ "$no_compat32" = 1 ] && [ "$multilib_noted" = 0 ]; then
+		multilib_noted=1
+		note "Note: lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (passing --no-install-compat32-libs to NVIDIA's installer)."
+		add notes "lib32-glibc skipped because [multilib] is disabled in /etc/pacman.conf (--no-install-compat32-libs used)"
+	fi
 	[ -n "$miss" ] || return 0
 	note
 	note "Step: prerequisites"
 	note "Missing: $miss."
 	if [ "$fam" = none ]; then
 		if [ -z "$req_miss" ]; then
-			note "Warning: no apt, dnf, zypper or pacman found; staged kernel headers are missing ($staged_miss). Continuing with the running kernel $kver."
-			add notes "staged kernel headers missing: $staged_miss"
+			if [ -n "$staged_miss" ]; then
+				note "Warning: no apt, dnf, zypper or pacman found; staged kernel headers are missing ($staged_miss). Continuing with the running kernel $kver."
+				add notes "staged kernel headers missing: $staged_miss"
+			fi
 			return 0
 		fi
 		note "No apt, dnf, zypper or pacman found: install them with your package manager, then run this again. Nothing was changed."
@@ -380,14 +477,22 @@ prerequisites() {
 	missing_prereqs "$1"
 	[ -n "$miss" ] || return 0
 	if [ -z "$req_miss" ]; then
-		note "Warning: staged kernel headers are still missing ($staged_miss); continuing with the running kernel $kver."
-		add notes "staged kernel headers still missing: $staged_miss"
+		if [ -n "$staged_miss" ]; then
+			note "Warning: staged kernel headers are still missing ($staged_miss); continuing with the running kernel $kver."
+			add notes "staged kernel headers still missing: $staged_miss"
+		fi
+		if [ -n "$opt_miss" ]; then
+			note "Warning: optional prerequisites are still missing ($opt_miss); continuing."
+			add notes "optional prerequisites still missing: $opt_miss"
+		fi
 		return 0
 	fi
 	case $req_miss in
 	*"headers of the running kernel"*)
 		note "The headers of the running kernel $kver are still not installed: the package manager offers only those of a newer kernel."
 		note "Update the system, restart the VM into the new kernel, then run this again." ;;
+	*"DRM display helper modules of the running kernel"*)
+		drm_missing_hint ;;
 	*) note "Still missing: $req_miss. Install them yourself, then run this again." ;;
 	esac
 	return 1
@@ -490,6 +595,15 @@ if [ "$un" = 0 ]; then
 	fi
 fi
 
+run_nv_installer() {
+	_src=$1
+	set -- --silent --kernel-module-type=proprietary
+	command -v dkms >/dev/null 2>&1 && set -- "$@" --dkms
+	[ "$no_compat32" = 1 ] && set -- "$@" --no-install-compat32-libs
+	note "Running NVIDIA's installer: sh $_src $*"
+	sh "$_src" "$@"
+}
+
 # ---- install: NVIDIA's guest driver
 plan='' prc=''
 action='patch'
@@ -582,9 +696,8 @@ if [ "$un" = 0 ]; then
 			rm -rf -- "${state:?}/$cur"
 			add applied "NVIDIA driver $cur removed"
 		fi
-		note "Running NVIDIA's installer: sh $src --silent --kernel-module-type=proprietary"
-		ilogt=$(stat -c %Y -- "$ilog" 2>/dev/null)   # the log of an earlier run is not read
-		sh "$src" --silent --kernel-module-type=proprietary
+		ilogt=$(stat -c %y -- "$ilog" 2>/dev/null)   # the log of an earlier run is not read
+		run_nv_installer "$src"
 		irc=$?
 		desktop_start
 		if [ "$irc" != 0 ]; then
@@ -593,14 +706,28 @@ if [ "$un" = 0 ]; then
 				rebuild_initramfs
 				note "Restart the VM, then run install.sh again."
 			fi
+			ilog_updated=0
+			[ "$(stat -c %y -- "$ilog" 2>/dev/null)" = "$ilogt" ] || ilog_updated=1
 			hdr=''
-			[ "$(stat -c %Y -- "$ilog" 2>/dev/null)" = "$ilogt" ] ||
+			[ "$ilog_updated" = 1 ] &&
 				hdr=$(sed -n 's/.*fatal error: \(linux\/[^:]*\): No such file or directory.*/\1/p' "$ilog" 2>/dev/null | head -n1)
 			if [ -n "$hdr" ]; then
 				note "NVIDIA's guest driver $srcver does not build on kernel $kver: it needs the kernel header $hdr, which this kernel does not have."
 				note "Start the VM with an older kernel (on a rolling distribution, its LTS kernel), then run install.sh again."
 			fi
+			if [ "$ilog_updated" = 1 ] && grep -qE 'drm_display_helper|CONFIG_DRM' "$ilog" 2>/dev/null; then
+				drm_missing_hint
+			fi
+			if [ "$ilog_updated" = 1 ] && grep -qE 'Required key not available|Key was rejected by service' "$ilog" 2>/dev/null; then
+				secure_boot_hint
+			elif secure_boot_enabled; then
+				note "Note: UEFI Secure Boot is enabled in this VM. If loading the unsigned NVIDIA kernel module failed, disable Secure Boot in the VM's OVMF/UEFI firmware settings or enroll a Machine Owner Key (MOK) with mokutil."
+			fi
 			die "NVIDIA's installer failed (exit $irc); see $ilog." "$irc"
+		fi
+		if secure_boot_enabled; then
+			note "Note: UEFI Secure Boot is enabled in this VM. Enroll a Machine Owner Key (MOK) with mokutil or disable Secure Boot in OVMF/UEFI settings if the NVIDIA kernel module fails to load after reboot."
+			add notes "UEFI Secure Boot is enabled: enroll a MOK key with mokutil or disable Secure Boot in OVMF/UEFI if the NVIDIA kernel module fails to load"
 		fi
 		add applied "NVIDIA's guest driver $srcver installed from $src"
 		restart=1
@@ -680,7 +807,7 @@ elif [ "$un" = 0 ]; then
 		note "Solves: without it the NVIDIA driver in this guest cannot start the GPU."
 		note "Needed here because this host runs NVIDIA's driver with its resource manager on the host CPU."
 		if ask "Without this setting the GPU will not work in this guest."; then
-			mkdir -p -- "$(dirname -- "$conf")" && printf '%s\n' "$want" >"$conf" || die "cannot write $conf"
+			{ mkdir -p -- "$(dirname -- "$conf")" && printf '%s\n' "$want" >"$conf"; } || die "cannot write $conf"
 			rebuild_initramfs
 			add applied "driver setting written to $conf"
 			restart=1

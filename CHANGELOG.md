@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.3] - 2026-12-07
+
+Fixes CPU-RM guest slowdowns under concurrent host desktop and Looking Glass loads, hardens desktop Linux, Clang/LLD, and CachyOS host support, brings libvirt KVM to full parity with Proxmox VE, and improves `report` and guest tools; existing `0.6.x` hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).
+
+### Highlights
+
+- **Zero-timer CPU-RM scheduler default (Issue #12, thanks to @RibShark):** Switches the default CPU-RM scheduler to the zero-timer binary patch (`openc_scheduler=off`), eliminating guest stalls under concurrent host desktop, Looking Glass, and NVML workloads across Ampere, Ada, and Blackwell. An improved deadlock-free open-C scheduler remains available via `--openc-scheduler on`.
+- **Full libvirt and Linux KVM parity:** Persists libvirt VF vGPU types in domain metadata with boot-time auto-typing and a managed QEMU `prepare` hook (`vm prepare-libvirt`), and brings libvirt `vm attach`, `detach`, `iso`, and `check` to full Proxmox VE parity.
+- **Desktop Linux, Clang/LLD, and CachyOS host fixes (Issue #13, thanks to @Henri-J-Norden):** Guards idle SR-IOV VFs against runtime-PM, suspend, and shutdown crashes across R580 and R620, enables VFs natively via `pci-pf-stub` without unbinding `.1` HDMI audio, and auto-detects `CONFIG_CC_IS_CLANG` and `CONFIG_LD_IS_LLD` (`LLVM=1 CC=clang LD=ld.lld`) across driver builds and kernel upgrade hooks.
+- **Host desktop `nvidia_drm` `fbdev=0` (PR #10, thanks to @GustavoBorges13):** Loads `nvidia_drm` with `fbdev=0` under `host_display=desktop` while keeping `fbdev=1` for `host_display=console`, fixing SDDM, Xorg, and VT-switch hangs on desktop hosts.
+- **Hardened `report` and unified guest agent:** Shares one guest agent across Proxmox VE and libvirt (`--windows-vm` works on both), and adds permission-gated guest diagnostics (`--probe-guests` / `--no-guest-probe`), live module parameters, and cleaner anonymized VM summaries to `geforce-sriov report`.
+
+### Fixes and polish
+
+- **Windows and Linux guest-tools reliability:** Removes fragile DISM checks and fixes the exit `3010` pending-reboot race so Blackwell Windows HAGS settings apply cleanly on fresh and upgraded VMs; on Linux guests, auto-installs `linux-modules-extra` on Ubuntu cloud kernels (Issue #9), guards optional Arch `[multilib]` and openSUSE `dkms` packages, and rebuilds all kernels with `dracut --regenerate-all --force`.
+- **VFIO migration state and Looking Glass B7 note:** Fixes `nvidia-vgpu-vfio` Migration v2 device-state queries across R580 and R620; for Windows VMs using Looking Glass B7 `D12` with live migration enabled, set `[d12] indirectCopy=yes` or `capture=DXGI`.
+- **CachyOS, Arch, and Limine polish:** Prefers `limine-mkinitcpio` during `uninstall`, adds Arch and CachyOS kernel header hints, orders activation finish before `sddm`/`gdm`/`gdm3`/`lightdm`, and adds verified GeForce RTX 5070 (`GB205`) guidance to `docs/compatibility.md`.
+- **Clearer software and license notice (Issue #11, thanks to @Am0rphous):** Highlights in `README.md` that NVIDIA vGPU software and licenses are not included and are the user's responsibility.
+
+---
+
 ## [0.6.2] - 2026-12-04
 
 Adds support for kernels built without `CONFIG_MODVERSIONS` (such as Fedora 44), fixes silent 4 MiB truncation on compressed NVIDIA kernel modules (`.ko.xz`, `.ko.zst`, `.ko.gz`), and fixes Fedora and Arch host integration paths; existing `0.6.x` hosts upgrade in place (`sudo make install && sudo geforce-sriov setup`).

@@ -6,7 +6,6 @@ package status
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/noon-at-cgn/geforce-sriov/internal/activate"
 	"github.com/noon-at-cgn/geforce-sriov/internal/config"
@@ -64,7 +64,7 @@ func RunStatusArgs(ctx context.Context, h sys.Host, version string, args []strin
 	opts.Version = version
 	fs.BoolVar(&opts.Verbose, "verbose", false, "show patch details, per-GPU mechanisms, and full host checks")
 	fs.BoolVar(&opts.Verbose, "v", false, "shorthand for --verbose")
-	fs.StringVar(&opts.WindowsVM, "windows-vm", "", "query Windows guest HAGS/bypass settings via Proxmox qm guest exec")
+	fs.StringVar(&opts.WindowsVM, "windows-vm", "", "query Windows guest HAGS/bypass settings via QEMU guest agent (Proxmox VMID or libvirt domain)")
 	fs.StringVar(&opts.GPU, "gpu", "", "limit status output to one GPU PCI address")
 	fs.StringVar(&opts.ConfigPath, "config", "", "override config file path")
 
@@ -80,7 +80,7 @@ func RunStatusArgs(ctx context.Context, h sys.Host, version string, args []strin
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "geforce-sriov status: unexpected argument %q\n", fs.Arg(0))
-		fmt.Fprintln(stderr, "Usage: geforce-sriov status [--verbose|-v] [--windows-vm VMID] [--gpu ADDR]")
+		fmt.Fprintln(stderr, "Usage: geforce-sriov status [--verbose|-v] [--windows-vm ID|NAME] [--gpu ADDR]")
 		return ExitUsage
 	}
 	return RunStatus(ctx, h, opts, stdout, stderr)
@@ -769,47 +769,31 @@ const windowsHAGSQueryPS = `$ErrorActionPreference='SilentlyContinue';` +
 	`};` +
 	`"HwSchMode=$hwVal"; "HwSchModeManaged=$hwM"; "HwSchModeTarget=$hwT"; "RmDisableVgpuHwsBypass=$byVal"; "RmDisableVgpuHwsBypassManaged=$byM"; "Blackwell=$bw"; "BlackwellMig=$mig"; "AdapterName=$ad"`
 
-type qmGuestExecOutput struct {
-	ExitCode int    `json:"exitcode"`
-	Exited   int    `json:"exited"`
-	OutData  string `json:"out-data"`
-	ErrData  string `json:"err-data"`
-}
-
 func isBlackwellMIGProfileName(name string) bool {
 	return name != "" && reBlackwellMIGProfile.MatchString(name)
 }
 
 func printWindowsVMStatus(ctx context.Context, h sys.Host, vmID string, stdout io.Writer) []string {
 	fmt.Fprintf(stdout, "Windows guest HAGS (VM %s):\n", vmID)
-	if _, err := h.LookPath("qm"); err != nil {
-		fmt.Fprintln(stdout, "  --windows-vm uses Proxmox's qm guest exec; inside Windows run driver-setting.ps1 status")
+	agent, err := vm.DetectGuestAgent(h, "")
+	if err != nil {
+		fmt.Fprintln(stdout, "  --windows-vm uses Proxmox qm guest exec or libvirt virsh qemu-agent-command; inside Windows run driver-setting.ps1 status")
 		return nil
 	}
 
-	res, err := h.Run(ctx, "qm", "guest", "exec", vmID, "--timeout", "15", "--",
+	execRes, err := agent.Exec(ctx, vmID, 15*time.Second,
 		"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", windowsHAGSQueryPS)
-	if err != nil || res.ExitCode != 0 {
-		msg := strings.TrimSpace(res.Stderr)
-		if msg == "" && err != nil {
-			msg = err.Error()
-		}
-		fmt.Fprintf(stdout, "  could not query VM %s via qm guest exec: %s\n", vmID, msg)
+	if err != nil {
+		fmt.Fprintf(stdout, "  could not query VM %s via QEMU guest agent: %s\n", vmID, err)
 		fmt.Fprintln(stdout, "  inside Windows, run: driver-setting.ps1 status")
 		return nil
 	}
-
-	payload := res.Stdout
-	var parsed qmGuestExecOutput
-	if jerr := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &parsed); jerr == nil && (parsed.OutData != "" || parsed.ErrData != "" || parsed.Exited != 0) {
-		if parsed.ExitCode != 0 && parsed.OutData == "" {
-			fmt.Fprintf(stdout, "  guest PowerShell exited %d: %s\n", parsed.ExitCode, strings.TrimSpace(parsed.ErrData))
-			return nil
-		}
-		payload = parsed.OutData
+	if execRes.ExitCode != 0 && execRes.Stdout == "" {
+		fmt.Fprintf(stdout, "  guest PowerShell exited %d: %s\n", execRes.ExitCode, strings.TrimSpace(execRes.Stderr))
+		return nil
 	}
 
-	kv := parseSimpleKV(payload)
+	kv := parseSimpleKV(execRes.Stdout)
 	hwVal := kv["HwSchMode"]
 	if hwVal == "" {
 		hwVal = "absent"

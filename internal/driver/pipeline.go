@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -62,6 +63,18 @@ func HeaderPackageName(kver string) string {
 		return "pve-headers-" + kver
 	case strings.Contains(kver, ".fc") || strings.Contains(kver, ".el"):
 		return "kernel-devel-" + kver
+	case strings.Contains(kver, "-cachyos-lts"):
+		return "linux-cachyos-lts-headers"
+	case strings.Contains(kver, "cachyos"):
+		return "linux-cachyos-headers"
+	case strings.Contains(kver, "-arch"):
+		return "linux-headers"
+	case strings.Contains(kver, "-zen"):
+		return "linux-zen-headers"
+	case strings.Contains(kver, "-hardened"):
+		return "linux-hardened-headers"
+	case strings.HasSuffix(kver, "-lts"):
+		return "linux-lts-headers"
 	default:
 		return "linux-headers-" + kver
 	}
@@ -358,9 +371,20 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 				}
 			}
 			if !opts.DryRun {
-				runRes, runErr := h.Run(ctx, "sh", opts.HostRunPath,
+				kdir := h.RootPath("lib", "modules", targetKernel, "build")
+				tc := DetectKernelToolchain(h, kdir)
+				runArgs := []string{
+					opts.HostRunPath,
 					"--silent", "--dkms", "--skip-module-load",
-					"--kernel-module-type=proprietary", "--no-x-check")
+					"--kernel-module-type=proprietary", "--no-x-check",
+				}
+				var runRes sys.ExecResult
+				var runErr error
+				if envVars := tc.EnvVars(); len(envVars) > 0 {
+					runRes, runErr = h.RunWithEnv(ctx, MergeEnv(os.Environ(), envVars), "", "sh", runArgs...)
+				} else {
+					runRes, runErr = h.Run(ctx, "sh", runArgs...)
+				}
 				if runErr != nil || runRes.ExitCode != 0 {
 					return nil, fmt.Errorf("NVIDIA host installer failed: %v (%s)", runErr, strings.TrimSpace(runRes.Stderr))
 				}
@@ -611,8 +635,16 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 	}
 	osFreeMemGuardApplied = true
 
+	if err := ApplyVirtfnPMShutdownGuard(h, scratchDir); err != nil {
+		return nil, fmt.Errorf("apply virtfn PM/shutdown guard: %w", err)
+	}
+
 	if err := applyNamedPatch("vgpu-vfio-default-params.patch", nil); err != nil {
 		return nil, fmt.Errorf("apply vgpu-vfio-default-params.patch: %w", err)
+	}
+
+	if err := applyNamedPatch("vgpu-vfio-mig-state.patch", nil); err != nil {
+		return nil, fmt.Errorf("apply vgpu-vfio-mig-state.patch: %w", err)
 	}
 
 	// 3. Build kernel modules via kbuild.
@@ -621,12 +653,14 @@ func Prepare(ctx context.Context, h sys.Host, opts PrepareOptions) (*PrepareResu
 		jobs = 1
 	}
 	sysSrc := h.RootPath("lib", "modules", targetKernel, "build")
+	tc := DetectKernelToolchain(h, sysSrc)
 	makeArgs := []string{
 		fmt.Sprintf("-j%d", jobs),
 		"SYSSRC=" + sysSrc,
 		"NV_KERNEL_MODULES=" + strings.Join(wantedMods, " "),
-		"modules",
 	}
+	makeArgs = append(makeArgs, tc.MakeArgs()...)
+	makeArgs = append(makeArgs, "modules")
 	mkRes, err := h.RunWithEnv(ctx, nil, scratchDir, "make", makeArgs...)
 	if err != nil || mkRes.ExitCode != 0 {
 		return nil, fmt.Errorf("kbuild failed for %s: %v (%s)", targetKernel, err, strings.TrimSpace(mkRes.Stderr))
@@ -902,17 +936,17 @@ func wantedKernelModules(cfg config.Config) []string {
 // PatchSpecVersion is bumped whenever the tool adds or modifies ELF binary
 // patch rows or payloads so existing driver-build caches automatically rebuild
 // on upgrade.
-const PatchSpecVersion = "v0.6.1-r1"
+const PatchSpecVersion = "v0.6.3-r1"
 
-// ComputePatchSpecHash returns a deterministic SHA-256 hex digest covering
-// PatchSpecVersion and the exact ordered list of ELF binary patch row names
-// planned for plan.
-func ComputePatchSpecHash(plan PatchPlan) string {
+// PlannedPatchSpecRows returns the exact ordered list of ELF binary patch row
+// names covered by ComputePatchSpecHash for plan (mirroring elfpatch.PlanRows
+// plus plugin-gr-caps when applicable).
+func PlannedPatchSpecRows(plan PatchPlan) []string {
 	p2pMode := plan.P2P
 	if p2pMode == "" {
 		p2pMode = config.P2POff
 	}
-	rows := make([]string, 0, 24)
+	rows := make([]string, 0, 32)
 	if !plan.SkipBinaryScheduler {
 		rows = append(rows, "scheduler")
 	}
@@ -933,11 +967,32 @@ func ComputePatchSpecHash(plan PatchPlan) string {
 		rows = append(rows, "vgpu-live-migration")
 	}
 	if plan.DCUnlocks {
-		rows = append(rows, "dc-info-tesla", "dc-bw-atomics", "dc-bw-cto", "dc-brand-quadro", "dc-gr-ws-caps")
+		rows = append(rows,
+			"dc-info-tesla",
+			"dc-bw-atomics",
+			"dc-bw-cto",
+			"dc-brand-quadro",
+			"dc-gr-ws-caps",
+			"dc-w2-present-pace",
+			"dc-nvenc-unlimited",
+			"dc-cuda-p0-clocks",
+		)
 	}
 	if plan.BlackwellMIG {
 		if plan.Major >= 620 {
-			rows = append(rows, "mig-gpu-prop", "mig-validate", "mig-skyline", "mig-gb206-table", "mig-ugpu-mask", "mig-swizzid-skip", "mig-smc-devid", "mig-gi-create", "mig-gi-delete", "mig-vf-gi-fallback")
+			rows = append(rows,
+				"mig-gpu-prop",
+				"mig-validate",
+				"mig-skyline",
+				"mig-gb206-table",
+				"mig-ugpu-mask",
+				"mig-swizzid-skip",
+				"mig-smc-devid",
+				"mig-gi-create",
+				"mig-gi-delete",
+				"mig-vf-gi-fallback",
+				"mig-rollback-status",
+			)
 		} else {
 			rows = append(rows, "mig-gpu-prop", "mig-validate", "mig-skyline")
 		}
@@ -954,6 +1009,14 @@ func ComputePatchSpecHash(plan PatchPlan) string {
 	if devices.NeedsGrCapsMajor(plan.Major) {
 		rows = append(rows, "plugin-gr-caps")
 	}
+	return rows
+}
+
+// ComputePatchSpecHash returns a deterministic SHA-256 hex digest covering
+// PatchSpecVersion and the exact ordered list of ELF binary patch row names
+// planned for plan.
+func ComputePatchSpecHash(plan PatchPlan) string {
+	rows := PlannedPatchSpecRows(plan)
 	var b strings.Builder
 	fmt.Fprintf(&b, "spec=%s\nmajor=%d\nrows=%s\n", PatchSpecVersion, plan.Major, strings.Join(rows, ","))
 	return sha256Hex([]byte(b.String()))

@@ -46,19 +46,21 @@ type Flags struct {
 
 	ForceMechPerCard map[devices.BDF]devices.MechMask // 0 value in map means clear ("none"/"default")
 
-	ARI              bool
-	ARISet           bool
-	VFBAR1           string // global override ("auto", "off", or canonical power-of-two size)
-	VFBAR1Set        bool
-	VFBAR1PerCard    map[devices.BDF]string // "" value in map means clear per-card override ("default")
-	LiveMigration    bool
-	LiveMigrationSet bool
-	DCUnlocks        bool
-	DCUnlocksSet     bool
-	TensorFP32       bool
-	TensorFP32Set    bool
-	MIG              bool
-	MIGSet           bool
+	ARI               bool
+	ARISet            bool
+	VFBAR1            string // global override ("auto", "off", or canonical power-of-two size)
+	VFBAR1Set         bool
+	VFBAR1PerCard     map[devices.BDF]string // "" value in map means clear per-card override ("default")
+	LiveMigration     bool
+	LiveMigrationSet  bool
+	DCUnlocks         bool
+	DCUnlocksSet      bool
+	TensorFP32        bool
+	TensorFP32Set     bool
+	MIG               bool
+	MIGSet            bool
+	OpenCScheduler    bool
+	OpenCSchedulerSet bool
 
 	HostDisplay   *config.HostDisplayMode
 	HostCUDA      *bool
@@ -474,6 +476,18 @@ func ParseFlags(h sys.Host, args []string) (Flags, error) {
 			f.MIG = b
 			f.MIGSet = true
 
+		case "--openc-scheduler":
+			v, err := nextVal(name)
+			if err != nil {
+				return f, err
+			}
+			b, err := parseOnOffFlag(name, v)
+			if err != nil {
+				return f, err
+			}
+			f.OpenCScheduler = b
+			f.OpenCSchedulerSet = true
+
 		case "--guest-tools":
 			v, err := nextVal(name)
 			if err != nil {
@@ -634,6 +648,7 @@ Advanced:
   --skip-driver               Update config, units, and activation without rebuilding the host driver
   --stop-display-manager      Stop the host display manager during driver load/activation
   --mechanisms ADDR=MECHS     Force D194 mechanisms (livepatch,identity,vfcount; ADDR=none clears)
+  --openc-scheduler on|off    Use open-C cprm-nostall-nvc.patch instead of default binary scheduler patch (default: off)
   --force                     Allow untested driver majors or override non-fatal checks
   -h, --help                  Show this help
 `)
@@ -742,6 +757,9 @@ func FormatReproducibleCommand(plan *SetupPlan) string {
 	}
 	if !plan.Config.BlackwellMIG {
 		args = append(args, "--mig", "off")
+	}
+	if plan.Config.OpenCScheduler {
+		args = append(args, "--openc-scheduler", "on")
 	}
 	if !plan.Config.GuestTools {
 		args = append(args, "--guest-tools", "off")

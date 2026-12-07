@@ -33,6 +33,7 @@ type FakeHost struct {
 
 	ExecHandler    func(name string, args []string) (ExecResult, error)
 	ExecEnvHandler func(env []string, dir string, name string, args []string) (ExecResult, error)
+	WriteHook      func(resolvedPath string, data []byte) error
 	Calls          []ExecCall
 	LookPaths      map[string]string
 
@@ -203,15 +204,21 @@ func (f *FakeHost) ReadFile(p string) ([]byte, error) {
 
 func (f *FakeHost) WriteFile(p string, data []byte, perm fs.FileMode) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	rp, err := f.resolveLocked(p, true)
 	if err != nil {
+		f.mu.Unlock()
 		return err
 	}
 	delete(f.Symlinks, rp)
-	f.Files[rp] = append([]byte(nil), data...)
+	cp := append([]byte(nil), data...)
+	f.Files[rp] = cp
 	f.Modes[rp] = perm
 	f.ensureParentsLocked(rp)
+	hook := f.WriteHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(rp, cp)
+	}
 	return nil
 }
 

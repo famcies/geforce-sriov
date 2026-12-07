@@ -73,7 +73,8 @@ All binary patching runs in pure Go (`internal/elfpatch`) using masked x86_64 in
 
 | Target | Patch | Applied when | Summary |
 |---|---|---|---|
-| `nvidia/nv.c` | `cprm-nostall-nvc.patch` | Open-C CPU-RM scheduler (retires legacy binary `scheduler` edit) | Zero-polling open-C handler clearing a latched `NV_RUNLIST_SCHED_DISABLE` bit 0 (`0x00c00094` on Ampere/Ada; `0x00d00010` on Blackwell, derived from `NV_PMC_BOOT_0`) at `nvidia_isr_common_bh`, `nvidia_ioctl`, and `nvidia_rc_timer_callback` boundaries |
+| `nv-kernel.o_binary` | `scheduler` (`nopmudis`) | Default (`openc_scheduler=off`) | NOPs the conditional `jne` that branches into the PMU-off `NV_RUNLIST_SCHED_DISABLE` disable path (2 bytes `75 76 -> 90 90` on R580; 6 bytes `0f 85 rel32 -> 90 x 6` on R620) — zero timers, zero sleeps, zero polling, zero extra BAR0 MMIO reads across Ampere, Ada, and Blackwell |
+| `nvidia/nv.c` | `cprm-nostall-nvc.patch` | Opt-in (`openc_scheduler=on` / `--openc-scheduler on`) | Zero-polling open-C handler clearing a latched `NV_RUNLIST_SCHED_DISABLE` bit 0 (`NV_PTOP_DEVICE_INFO2` dynamic GR0 `runlistPriBase`, `+0x94` Ampere/Ada, `+0x10` Blackwell) at `nvidia_isr_common_bh`, `nvidia_ioctl`, and `nvidia_rc_timer_callback` boundaries via deduplicated per-GPU `delayed_work` |
 | `nv-kernel.o_binary` | `module-gate` | Always | Replaces post-probe `jne` refusal branch with `90 90` so GeForce hardware binds in CPU-RM mode |
 | `nv-kernel.o_binary` | `vf-count-cfg` / `vf-count` | `vf-count-cfg` (1 byte) when `ari=on` and an Ada/Ampere card needs VF raising; legacy 4-byte `vf-count` when `ari=off` | `vf-count-cfg` reads each PF's own PCI config space (up to 32 VFs; omitted on Ampere `<= 16` VFs, Pro Ada, and Blackwell-only hosts). Legacy `vf-count` replaces BAR0-mirrored `TotalVFs` with `4` |
 | `nv-kernel.o_binary` | `type-table-accept` | Always | Replaces `test %eax,%eax` (`85 c0`) with `xor %eax,%eax` (`31 c0`) to accept VRAM-scaled counts |
@@ -91,6 +92,7 @@ All binary patching runs in pure Go (`internal/elfpatch`) using masked x86_64 in
 | `libnvidia-vgpu.so` | `plugin-gr-caps` | R580 (`580.x`) and R620 (`620.x`) | Trampoline in `.text` padding clears bit 2 of byte 1 in `grCapsBits`, preventing ~300 ms guest OpenGL pauses while keeping bare-metal `dc-gr-ws-caps` intact |
 | `nvidia/os-interface.c` | `os-free-mem-vmalloc-guard.patch` | Always | Guards the `NV_KFREE` branch of `os_free_mem()` with `if (unlikely(is_vmalloc_addr(address))) { WARN_ON_ONCE(1); return; }` so an interior `vmalloc` pointer cannot fault inside `kfree()` |
 | `nvidia-vgpu-vfio/nvidia-vgpu-vfio.c` | `vgpu-vfio-default-params.patch` | Always | Adds writable `default_vgpu_params` module parameter applied per PF inside `nv_vgpu_vfio_create()` |
+| `nvidia-vgpu-vfio/vgpu-vfio-pci-core.c` | `vgpu-vfio-mig-state.patch` | Always | Reads live `migration_info.vfio_state` instead of stale `vfio_device_state` in `nv_vfio_pci_get_device_state()` for Linux 6.x/7.x VFIO Migration v2 |
 | `common/inc/nv-linux.h`, `nvidia/nv.c` | `client-accept.patch` | Host display/CUDA + version diff | Relaxes `NV_ESC_CHECK_VERSION_STR` for the companion Linux guest library version and rewrites `GET_BUILD_VERSION` (`0x101`/`0x13e`) on non-host-checked / accepted fds |
 | `nvidia-drm` / `modeset` | `gpu-allow.patch` | `host_display=console\|desktop` | Adds `gpu_allow` module parameter restricting host display modules to the boot GPU ID |
 
@@ -106,11 +108,12 @@ All binary patching runs in pure Go (`internal/elfpatch`) using masked x86_64 in
 </details>
 
 <details>
-<summary>Detailed breakdown: core nv-kernel.o_binary and open-C scheduler patches</summary>
+<summary>Detailed breakdown: core nv-kernel.o_binary and scheduler patches</summary>
 
-1. **Open-C `cprm-nostall-nvc.patch` (and legacy `scheduler`):**
-   - **Why it is needed:** In CPU-RM mode, a vGPU host RM callback can leave `NV_RUNLIST_SCHED_DISABLE` bit 0 latched, causing guest GPU stalls.
-   - **What it changes:** `driver-patches/cprm-nostall-nvc.patch` retires the legacy binary `scheduler` edit with a zero-polling open-C handler in `nvidia/nv.c`. It derives the register offset at runtime from `NV_PMC_BOOT_0` (`0x00c00094` on Ampere `0x17` / Ada `0x19`, `0x00d00010` on Blackwell `0x1b`), performs zero MMIO reads when no VFs exist, waits `500..600 us` only when bit 0 is latched (confirming past legitimate `60..180 us` channel teardown), and clears bit 0 at `nvidia_isr_common_bh`, `nvidia_ioctl`, and `nvidia_rc_timer_callback` boundaries.
+1. **`scheduler` (`nopmudis`, default) and optional open-C `cprm-nostall-nvc.patch`:**
+   - **Why it is needed:** In CPU-RM mode, a vGPU host RM callback checks a PMU-off flag and branches into a runlist-disable path that leaves `NV_RUNLIST_SCHED_DISABLE` bit 0 latched, causing guest GPU stalls.
+   - **What it changes (default, `openc_scheduler=off`):** `internal/elfpatch/scheduler.go` locates the unique conditional `jne` in the RM scheduler callback (`_nv052453rm+0x28` / 2 bytes `75 76 -> 90 90` on R580; `_nv047987rm+0x30` / 6 bytes `0f 85 rel32 -> 90 90 90 90 90 90` on R620) and replaces it with `NOP`s so the spurious disable path is never taken — zero timers, zero sleeps, zero polling, zero extra BAR0 MMIO reads, and zero interference with RM RC recovery or `/dev/nvidiactl` across Ampere, Ada, and Blackwell.
+   - **Opt-in open-C mode (`openc_scheduler=on` / `--openc-scheduler on`):** Skips the binary `scheduler` row and applies `driver-patches/cprm-nostall-nvc.patch` in `nvidia/nv.c`, which discovers each GPU's GR0 `runlistPriBase` dynamically at runtime from hardware `NV_PTOP_DEVICE_INFO2` (`+0x94`/`+0x98` on Ampere `0x17` / Ada `0x19`, `+0x10`/`+0x14` on Blackwell `0x1b`, with architecture fallback), performs zero BAR0 MMIO reads when `sriov_numvfs == 0` (via cached non-GPL PCIe SR-IOV config space), respects in-flight hardware preemptions (`NV_RUNLIST_PREEMPT[21:20]`) and genuine per-GPU RC recovery (`NV_FLAG_IN_RECOVERY` / `rm_run_rc_callback != NV_OK`) without any global `/dev/nvidiactl` lockout, and offloads the `500..600 us` confirmation wait onto a deduplicated per-GPU `delayed_work` triggered at `nvidia_isr_common_bh`, `nvidia_ioctl`, and `nvidia_rc_timer_callback` boundaries.
 
 2. **`module-gate`**
    - **Why it is needed:** During probe, `rm_is_supported_device()` calls `os_is_vgx_hyper()` and rejects consumer GeForce GPUs on CPU-RM hosts with `"vGPU host system is not supported by"`.

@@ -84,6 +84,7 @@ type Options struct {
 	TransitionWait  time.Duration
 	RescanWait      time.Duration
 	EnableRetryWait time.Duration
+	VFSettleWait    time.Duration
 	VFBindWait      time.Duration
 	VFTypesWait     time.Duration
 	VFActiveWait    time.Duration
@@ -113,6 +114,11 @@ func (o Options) withDefaults() Options {
 	}
 	if o.EnableRetryWait <= 0 {
 		o.EnableRetryWait = 30 * time.Second
+	}
+	if o.VFSettleWait == 0 {
+		o.VFSettleWait = 500 * time.Millisecond
+	} else if o.VFSettleWait < 0 {
+		o.VFSettleWait = 0
 	}
 	if o.VFBindWait <= 0 {
 		o.VFBindWait = 15 * time.Second

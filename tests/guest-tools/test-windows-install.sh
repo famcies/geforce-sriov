@@ -186,10 +186,10 @@ Check (-not $global:reg.ContainsKey($MODEKEY) -and -not $global:reg.ContainsKey(
 Hags '32.0.16.2140'; $global:stuck = 'RmDisableVgpuHwsBypass'
 $o = Text { Invoke-Install } @()
 Check ($script:rc -eq 1 -and $o -like '*RmDisableVgpuHwsBypass did not read back as set*' -and $o -notlike "*$HAGS_SENTENCE*" -and $o -notlike '*Done:*Blackwell GPU scheduling settings*' -and (Test-Path -LiteralPath (Get-HagsRecord))) 'a scheduling value that did not read back was reported as done'
-# Blackwell on 19.x next to a 21.x Ada: nothing written, no step, no Rm4598628
+# Blackwell on 19.x next to a 21.x Ada: nothing written to HAGS, no Rm4598628, explicit non-silent WARNING + Skipped in Summary
 Hags '32.0.15.8253'
 $o = Text { Invoke-Install } @()
-Check (-not (Writes $MODEKEY) -and -not (Writes $BYPASSKEY) -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and $o -notlike '*scheduling*' -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'an ineligible guest got the scheduling values or Rm4598628'
+Check (-not (Writes $MODEKEY) -and -not (Writes $BYPASSKEY) -and $global:reg[$SETKEY] -eq 0 -and -not $global:reg.ContainsKey("$SVC|Rm4598628") -and -not (Test-Path -LiteralPath (Get-HagsRecord)) -and $o -like '*WARNING: Skipping Blackwell HAGS settings*' -and $o -like '*32.0.15.8253*' -and $o -like '*Skipped:*Blackwell GPU scheduling settings*') 'Blackwell on 19.x either wrote HAGS/Rm4598628 or skipped HAGS silently without a WARNING and Summary entry'
 ${function:Set-RegVal} = $setRegVal
 
 # unrecognized driver version: exit code 0 with a warning, the setting is written, the files are not touched
@@ -550,6 +550,73 @@ function Get-NvDisplayDevices { @() }
 Reset; $doYes = $true
 $o = Text { Invoke-Install } @()
 Check ((Patched $f1) -and (Patched $f2) -and $o -notlike '*Ampere-only*') 'no-PCI-device fallback triggered Ampere-only skip or missed driver files'
+
+# ---- v0.6.3 hardening: exit 3010 pending-reboot race, non-silent Blackwell HAGS skip warnings, interactive HAGS decline, summary polish ----
+
+# Save Get-ActivePackage to restore after pending-reboot tests
+$savedGetActivePkg = ${function:Get-ActivePackage}
+$savedGetNvVer = ${function:Get-NvidiaVersion}
+
+# 1. Fresh Blackwell VM installing 621.40 from disc with setup.exe exit 3010 and Get-ActivePackage returning $null (registry DriverVersion/InfPath empty):
+#    MUST NOT abort before Invoke-SettingStep; applies RMSetVgpuGspPluginOffloadMode=0, HwSchMode=2, RmDisableVgpuHwsBypass=1, Fast Startup, and driver-update block; notes single reboot completes installation.
+function Get-NvDisplayDevices {
+	[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; Name = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'Error'; ClassKey = 'HKLM:\Example\Class\0001' }
+}
+function Get-ActivePackage { $null }
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and (Test-Path -LiteralPath (Get-HagsRecord))) "fresh Blackwell 621.40 exit 3010 did not apply RMSetVgpuGspPluginOffloadMode=0 + HwSchMode=2 + RmDisableVgpuHwsBypass=1: rc=$script:rc"
+Check ($global:hib.Count -eq 1 -and -not $global:hib[0] -and $global:reg[$BLK] -eq 1) 'fresh Blackwell 621.40 exit 3010 skipped Fast Startup or driver-update block'
+Check ($o -like '*single reboot completes installation*' -and $o -like '*RMSetVgpuGspPluginOffloadMode=0*' -and $o -like '*HwSchMode=2*' -and $o -like '*RmDisableVgpuHwsBypass=1*' -and $o -like '*windows\driver-setting.ps1 status*' -and $o -like '*nvidia-smi*') "fresh Blackwell 621.40 exit 3010 summary missed settings, single-reboot note, or verify commands: $o"
+
+# 2. Upgraded Blackwell VM (582.53 -> 621.40) with exit 3010: registry still holds old 32.0.15.8253, Get-ActivePackage still reports stale 582.53:
+#    MUST still apply HwSchMode=2 + RmDisableVgpuHwsBypass=1 + RMSetVgpuGspPluginOffloadMode=0, defer driver-files instead of patching old 582.53, exit 0.
+$global:stalePkg = $true
+function Get-ActivePackage { [pscustomobject]@{ Folder = $pkgDir; Version = '32.0.15.8253'; Inf = 'oem12.inf'; Device = 'example' } }
+function Get-NvidiaVersion($v) { if ($v -eq '32.0.15.8253') { '582.53' } else { $global:ver } }
+Reset; $doYes = $true; $global:hasDriver = $true; $global:ver = '582.53'; $global:runRc = 3010
+$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.15.8253'
+$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
+$exe = MkDisc '621.40'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:reg[$MODEKEY] -eq 2 -and $global:reg[$BYPASSKEY] -eq 1 -and -not (Patched $f1) -and $o -like '*single reboot completes installation*') "upgraded Blackwell 582.53->621.40 exit 3010 did not apply HAGS/GSP cleanly: rc=$script:rc"
+
+# 3. Fresh R580 VM (582.53) with exit 3010 and Get-ActivePackage returning $null:
+#    Still applies RMSetVgpuGspPluginOffloadMode=0 + Fast Startup + driver-update block, and prints reminder to reboot and re-run install.cmd once so file patching finishes.
+function Get-ActivePackage { $null }
+${function:Get-NvidiaVersion} = $savedGetNvVer
+function Get-NvDisplayDevices {
+	[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_26B1&SUBSYS_000010DE\0'; Name = 'NVIDIA RTX6000-Ada-2Q'; Status = 'Error'; ClassKey = 'HKLM:\Example\Class\0001' }
+}
+FastStartup 1 $null 1; $global:hasDriver = $false; $doYes = $true; $global:runRc = 3010
+$exe = MkDisc '582.53'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $global:hib.Count -eq 1 -and $global:reg[$BLK] -eq 1 -and $o -like '*re-run install.cmd once*file patching finishes*') "R580 exit 3010 did not apply setting/hygiene or print re-run reminder: $o"
+
+# Restore Get-ActivePackage
+${function:Get-ActivePackage} = $savedGetActivePkg
+
+# 4. Non-silent Blackwell HAGS skip warnings: consumer INF (nv_dispi) and empty DriverVersion both emit explicit WARNING + Skipped in Summary
+function Get-NvDisplayDevices {
+	[pscustomobject]@{ InstanceId = 'PCI\VEN_10DE&DEV_2BB5&SUBSYS_204E10DE\0'; Name = 'NVIDIA RTX PRO 6000 Blackwell'; Status = 'OK'; ClassKey = 'HKLM:\Example\Class\0001' }
+}
+Reset; $doYes = $true
+$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
+$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem99.inf'
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $o -like '*WARNING: Skipping Blackwell HAGS settings*' -and $o -like '*oem99.inf*' -and $o -like '*Skipped:*Blackwell GPU scheduling settings*') "Blackwell consumer INF skip did not emit WARNING + Summary entry: $o"
+
+Reset; $doYes = $true
+$o = Text { Invoke-Install } @()
+Check ($script:rc -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $o -like '*WARNING: Skipping Blackwell HAGS settings*' -and $o -like '*DriverVersion is empty*' -and $o -like '*Skipped:*Blackwell GPU scheduling settings*') "Blackwell missing DriverVersion skip did not emit WARNING + Summary entry: $o"
+
+# 5. Interactive: declining HAGS ('n') then accepting driver setting ('y') must NOT silently write HAGS via Invoke-GspApply
+Reset
+$global:reg['HKLM:\Example\Class\0001|DriverVersion'] = '32.0.16.2140'
+$global:reg['HKLM:\Example\Class\0001|InfPath'] = 'oem7.inf'
+$o = Text { Invoke-Install } @('n', 'y', 'n', 'n')
+Check ($script:rc -eq 0 -and $global:reg[$SETKEY] -eq 0 -and $null -eq $global:reg[$MODEKEY] -and $null -eq $global:reg[$BYPASSKEY] -and -not (Test-Path -LiteralPath (Get-HagsRecord))) 'declining HAGS interactively still wrote HAGS during Invoke-GspApply'
 
 exit $fail
 EOF2

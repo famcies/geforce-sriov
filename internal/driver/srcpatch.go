@@ -45,8 +45,10 @@ func defaultSourcePatchReader(name string) ([]byte, error) {
 // KeepBootDisplay or HostCUDA is set and linuxGuestVer differs from driverVer;
 // cprm-nostall-nvc.patch when OpenCScheduler is set;
 // hags-gb20x-gfxp-wfi.patch for nvidia.ko nv.c;
-// os-free-mem-vmalloc-guard.patch for nvidia.ko os-interface.c; and
-// vgpu-vfio-default-params.patch for nvidia-vgpu-vfio.ko).
+// os-free-mem-vmalloc-guard.patch for nvidia.ko os-interface.c;
+// the version-safe is_virtfn PM/shutdown guard for nvidia.ko nv.c and nv-pci.c;
+// and vgpu-vfio-default-params.patch + vgpu-vfio-mig-state.patch for
+// nvidia-vgpu-vfio.ko).
 func ComputeSourcePatchesHash(cfg config.Config, driverVer, linuxGuestVer string, reader SourcePatchReader) string {
 	return computeSourcePatchesHashFor(cfg.KeepBootDisplay(),
 		(cfg.KeepBootDisplay() || cfg.HostCUDA) && linuxGuestVer != "" && linuxGuestVer != driverVer,
@@ -86,10 +88,14 @@ func computeSourcePatchesHashFor(wantGPUAllow, wantClientAccept, wantOpenCSched,
 		if raw, err := reader("os-free-mem-vmalloc-guard.patch"); err == nil {
 			parts = append(parts, "os-free-mem-vmalloc-guard.patch="+sha256Hex(raw))
 		}
+		parts = append(parts, "virtfn-pm-shutdown-guard="+virtfnPMShutdownGuardDigest())
 	}
 	if wantVGPUVFIOParams {
 		if raw, err := reader("vgpu-vfio-default-params.patch"); err == nil {
 			parts = append(parts, "vgpu-vfio-default-params.patch="+sha256Hex(raw))
+		}
+		if raw, err := reader("vgpu-vfio-mig-state.patch"); err == nil {
+			parts = append(parts, "vgpu-vfio-mig-state.patch="+sha256Hex(raw))
 		}
 	}
 	if len(parts) == 0 {
@@ -325,4 +331,324 @@ func findLineMatches(haystack, needle [][]byte) []int {
 		}
 	}
 	return matches
+}
+
+type virtfnGuardAnchor struct {
+	name  string
+	re    *regexp.Regexp
+	guard string
+}
+
+type virtfnGuardFile struct {
+	relPath string
+	anchors []virtfnGuardAnchor
+}
+
+var virtfnPMShutdownGuardFiles = []virtfnGuardFile{
+	{
+		relPath: "nvidia/nv.c",
+		anchors: []virtfnGuardAnchor{
+			{
+				name: "nv_pmops_runtime_suspend",
+				re:   regexp.MustCompile(`(?m)^(?:static[ \t]+)?int\s+nv_pmops_runtime_suspend\s*\([^;{}]*\)\s*\{\r?\n`),
+				guard: "#ifdef NV_PCI_SRIOV_SUPPORT\n" +
+					"    if (dev_is_pci(dev) && to_pci_dev(dev)->is_virtfn)\n" +
+					"        return -EBUSY;\n" +
+					"#endif\n",
+			},
+			{
+				name: "nv_pmops_runtime_resume",
+				re:   regexp.MustCompile(`(?m)^(?:static[ \t]+)?int\s+nv_pmops_runtime_resume\s*\([^;{}]*\)\s*\{\r?\n`),
+				guard: "#ifdef NV_PCI_SRIOV_SUPPORT\n" +
+					"    if (dev_is_pci(dev) && to_pci_dev(dev)->is_virtfn)\n" +
+					"        return 0;\n" +
+					"#endif\n",
+			},
+			{
+				name: "nvidia_suspend",
+				re:   regexp.MustCompile(`(?m)^(?:static\s+)?NV_STATUS\s+nvidia_suspend\s*\([^;{}]*\)\s*\{\r?\n`),
+				guard: "#ifdef NV_PCI_SRIOV_SUPPORT\n" +
+					"    if (dev_is_pci(dev) && to_pci_dev(dev)->is_virtfn)\n" +
+					"        return NV_OK;\n" +
+					"#endif\n",
+			},
+			{
+				name: "nvidia_resume",
+				re:   regexp.MustCompile(`(?m)^(?:static\s+)?NV_STATUS\s+nvidia_resume\s*\([^;{}]*\)\s*\{\r?\n`),
+				guard: "#ifdef NV_PCI_SRIOV_SUPPORT\n" +
+					"    if (dev_is_pci(dev) && to_pci_dev(dev)->is_virtfn)\n" +
+					"        return NV_OK;\n" +
+					"#endif\n",
+			},
+		},
+	},
+	{
+		relPath: "nvidia/nv-pci.c",
+		anchors: []virtfnGuardAnchor{
+			{
+				name: "nv_pci_shutdown",
+				re:   regexp.MustCompile(`(?m)^(?:static\s+)?void\s+nv_pci_shutdown\s*\([^;{}]*\)\s*\{\r?\n`),
+				guard: "#ifdef NV_PCI_SRIOV_SUPPORT\n" +
+					"    if (pci_dev->is_virtfn)\n" +
+					"        return;\n" +
+					"#endif\n",
+			},
+		},
+	},
+}
+
+func virtfnPMShutdownGuardDigest() string {
+	var b strings.Builder
+	b.WriteString("virtfn-pm-shutdown-guard-v2\n")
+	for _, f := range virtfnPMShutdownGuardFiles {
+		b.WriteString(f.relPath)
+		b.WriteByte('\n')
+		for _, a := range f.anchors {
+			b.WriteString(a.name)
+			b.WriteByte('=')
+			b.WriteString(a.guard)
+		}
+	}
+	return sha256Hex([]byte(b.String()))
+}
+
+var cDeclKeywordPrefixes = []string{
+	"struct ", "union ", "enum ",
+	"const ", "volatile ", "static ", "register ",
+	"unsigned ", "signed ", "long ", "short ",
+	"int ", "char ", "void ", "bool ",
+	"size_t ", "ssize_t ",
+}
+
+var cStmtKeywords = map[string]bool{
+	"if": true, "else": true, "for": true, "while": true, "do": true,
+	"switch": true, "case": true, "default": true,
+	"return": true, "goto": true, "break": true, "continue": true,
+}
+
+func isCIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// isCDeclarationLine reports whether trimmed is a single-line C local variable
+// declaration (as opposed to an executable statement).
+func isCDeclarationLine(trimmed string) bool {
+	if !strings.HasSuffix(trimmed, ";") {
+		return false
+	}
+	lhs := strings.TrimSpace(strings.TrimSuffix(trimmed, ";"))
+	if eq := strings.IndexByte(lhs, '='); eq >= 0 {
+		lhs = strings.TrimSpace(lhs[:eq])
+	}
+	if lhs == "" {
+		return false
+	}
+	for _, pfx := range cDeclKeywordPrefixes {
+		if strings.HasPrefix(lhs, pfx) {
+			return true
+		}
+	}
+	// Function-pointer declaration such as `NvU32 (*cb)(struct device *dev);`.
+	if strings.Contains(lhs, "(*") {
+		return true
+	}
+	// Any remaining '(' is a function call or control-flow statement, not a decl.
+	if strings.ContainsAny(lhs, "()") {
+		return false
+	}
+	// Typedef declaration such as `NV_STATUS status` or `nv_linux_state_t *nvl`.
+	// Split on whitespace and '*' while rejecting C statement keywords.
+	fields := strings.Fields(strings.ReplaceAll(lhs, "*", " "))
+	if len(fields) < 2 {
+		return false
+	}
+	if cStmtKeywords[fields[0]] {
+		return false
+	}
+	return isCIdent(fields[0]) && isCIdent(strings.TrimRight(fields[1], ",[]0123456789"))
+}
+
+// findC90DeclBlockEnd scans forward from bodyStart (immediately after the
+// function's opening "{\n") and returns the byte offset immediately after the
+// leading local variable declarations (including balanced #if/#endif blocks
+// that declare locals). Placing statements at this offset satisfies C90
+// (-Wdeclaration-after-statement) while remaining idempotent on re-application.
+func findC90DeclBlockEnd(src []byte, bodyStart int) int {
+	pos := bodyStart
+	insertPos := bodyStart
+	ifDepth := 0
+	blockHasDecl := false
+	blockHasStmt := false
+
+	for pos < len(src) {
+		nl := bytes.IndexByte(src[pos:], '\n')
+		var lineEnd int
+		if nl < 0 {
+			lineEnd = len(src)
+		} else {
+			lineEnd = pos + nl + 1
+		}
+		trimmed := strings.TrimSpace(string(src[pos:lineEnd]))
+		pos = lineEnd
+
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") ||
+			(strings.HasPrefix(trimmed, "/*") && strings.HasSuffix(trimmed, "*/")) {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#if") {
+			if ifDepth == 0 {
+				blockHasDecl = false
+				blockHasStmt = false
+			}
+			ifDepth++
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#else") || strings.HasPrefix(trimmed, "#elif") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#endif") {
+			if ifDepth > 0 {
+				ifDepth--
+				if ifDepth == 0 {
+					if blockHasDecl {
+						insertPos = lineEnd
+						if blockHasStmt {
+							break
+						}
+					} else if blockHasStmt {
+						break
+					}
+				}
+			}
+			continue
+		}
+		if isCDeclarationLine(trimmed) {
+			if ifDepth == 0 {
+				insertPos = lineEnd
+			} else {
+				blockHasDecl = true
+			}
+			continue
+		}
+		if ifDepth == 0 {
+			break
+		}
+		blockHasStmt = true
+	}
+
+	return insertPos
+}
+
+// ApplyVirtfnPMShutdownGuard inserts early is_virtfn guards at the top of the
+// runtime PM, system PM, and PCI shutdown handlers in nvidia/nv.c and
+// nvidia/nv-pci.c. SR-IOV VFs bound to nvidia.ko carry NULL pci_get_drvdata();
+// without these guards, runtime suspend/resume (including CONFIG_PM_DEVFREQ),
+// system suspend/resume, or PCI shutdown dereference NULL nvl/nv pointers.
+//
+// Matching only each function signature through its opening brace makes the
+// guard version-safe across both R580 and R620 (proprietary and open) source
+// trees, idempotent on re-application, and fail-closed if any anchor is missing
+// or ambiguous. All files and anchors are validated before any file is written.
+func ApplyVirtfnPMShutdownGuard(h sys.Host, treeDir string) error {
+	type insertion struct {
+		pos   int
+		guard []byte
+	}
+	var edits []pendingPatchEdit
+
+	for _, spec := range virtfnPMShutdownGuardFiles {
+		relName := spec.relPath
+		if !safeRelPath(relName) {
+			return fmt.Errorf("virtfn PM/shutdown guard: invalid target path %q", relName)
+		}
+		parts := strings.Split(relName, "/")
+		cur := treeDir
+		for _, part := range parts {
+			cur = filepath.Join(cur, part)
+			lfi, err := h.Lstat(cur)
+			if err != nil {
+				return fmt.Errorf("virtfn PM/shutdown guard: %s: %w", relName, err)
+			}
+			if lfi.Mode()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("virtfn PM/shutdown guard: %s: refusing symlink target", relName)
+			}
+		}
+
+		targetPath := filepath.Join(treeDir, filepath.FromSlash(relName))
+		fi, err := h.Stat(targetPath)
+		if err != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("virtfn PM/shutdown guard: %s: missing or not a regular file", relName)
+		}
+		origBytes, err := h.ReadFile(targetPath)
+		if err != nil {
+			return fmt.Errorf("virtfn PM/shutdown guard: read %s: %w", relName, err)
+		}
+
+		var ins []insertion
+		for _, anchor := range spec.anchors {
+			locs := anchor.re.FindAllIndex(origBytes, -1)
+			if len(locs) != 1 {
+				return fmt.Errorf("virtfn PM/shutdown guard: %s: anchor %s: expected 1 match, found %d",
+					relName, anchor.name, len(locs))
+			}
+			insertPos := findC90DeclBlockEnd(origBytes, locs[0][1])
+			guardBytes := []byte(anchor.guard)
+			if bytes.HasPrefix(origBytes[insertPos:], guardBytes) {
+				continue
+			}
+			// Also detect an existing guard preceded only by a blank line.
+			trimmedRest := bytes.TrimLeft(origBytes[insertPos:], " \t\r\n")
+			if bytes.HasPrefix(trimmedRest, guardBytes) {
+				continue
+			}
+			ins = append(ins, insertion{pos: insertPos, guard: guardBytes})
+		}
+
+		if len(ins) == 0 {
+			continue
+		}
+
+		sort.Slice(ins, func(a, b int) bool { return ins[a].pos < ins[b].pos })
+		out := append([]byte(nil), origBytes...)
+		for j := len(ins) - 1; j >= 0; j-- {
+			p := ins[j].pos
+			g := ins[j].guard
+			next := make([]byte, 0, len(out)+len(g))
+			next = append(next, out[:p]...)
+			next = append(next, g...)
+			next = append(next, out[p:]...)
+			out = next
+		}
+
+		edits = append(edits, pendingPatchEdit{
+			targetPath: targetPath,
+			data:       out,
+			mode:       fi.Mode().Perm(),
+		})
+	}
+
+	for _, e := range edits {
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := h.AtomicWriteFile(e.targetPath, e.data, mode); err != nil {
+			return fmt.Errorf("virtfn PM/shutdown guard: write %s: %w", e.targetPath, err)
+		}
+	}
+	return nil
 }

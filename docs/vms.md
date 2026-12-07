@@ -33,12 +33,13 @@ flowchart LR
 | `sudo geforce-sriov vm detach <VM> [opts]` | Detach one VF (`--vf ADDR`), one GPU (`--gpu ADDR`), or all VFs (`--all`) |
 | `sudo geforce-sriov vm iso <VM> [opts]` | Mount (default), eject (`--eject`), or rebuild (`--build`) the guest-tools ISO |
 | `sudo geforce-sriov retype <VF_ADDR>` | Reset and re-apply a single idle VF's type, power state, and `vgpu_params` (FRL cap and VF BAR1 override) |
+| `sudo geforce-sriov vm prepare-libvirt <DOMAIN>` | Hook helper called by libvirt before QEMU start to apply persisted `<geforce-sriov:vgpu>` types and `vgpu_params` |
 
 ### Key options
 
-- `vm attach`: `--vf ADDR`, `--gpu ADDR`, `--type ID`, `--localtime` (Windows Proxmox clock), `--iso PATH`, `--no-guest-tools`, `--print`.
+- `vm attach`: `--vf ADDR`, `--gpu ADDR`, `--type ID`, `--localtime` (Windows clock on Proxmox VE or libvirt), `--iso PATH`, `--no-guest-tools`, `--print`.
 - `vm detach`: `--vf ADDR`, `--all`, `--gpu ADDR`, `--eject-iso`.
-- `vm iso`: `--eject`, `--iso PATH`, `--storage NAME`, `--build`, `--linux-driver FILE`, `--windows-driver FILE`, `--print`.
+- `vm iso`: `--eject`, `--update`, `--iso PATH`, `--storage NAME`, `--build`, `--linux-driver FILE`, `--windows-driver FILE`, `--print`.
 
 ## Proxmox VE, libvirt, and QEMU
 
@@ -60,7 +61,7 @@ hostpci0: 0000:01:00.4,mdev=nvidia-1521,pcie=1
 
 ### libvirt
 
-`vm attach` writes the VF's `current_vgpu_type` in sysfs and adds an unmanaged PCI hostdev via `virsh define`:
+`vm attach` writes the VF's `current_vgpu_type` in sysfs, records the VF-to-type mapping in domain `<metadata>` (`<geforce-sriov:vgpu>`), adds an unmanaged PCI hostdev via `virsh define`, and automatically attaches the guest-tools ISO on a Q35 SATA CD-ROM device (with `0644` permissions and SELinux `virt_content_t` context when SELinux is active):
 
 ```xml
 <hostdev mode='subsystem' type='pci' managed='no'>
@@ -69,8 +70,10 @@ hostpci0: 0000:01:00.4,mdev=nvidia-1521,pcie=1
 ```
 
 - Always use `managed='no'` (`managed='yes'` detaches the VF from `nvidia` and breaks vGPU).
-- For Windows guests, keep `<clock offset='localtime'/>`.
-- At host boot, `geforce-sriov-activate` restores sysfs types for VFs referenced by libvirt domains.
+- For Windows guests, keep `<clock offset='localtime'/>` (or pass `--localtime` to `vm attach`).
+- **Persisted types and managed QEMU hook:** `setup` installs a managed libvirt QEMU `prepare` hook (`/etc/libvirt/hooks/qemu` or `/etc/libvirt/hooks/qemu.d/geforce-sriov`) that runs `geforce-sriov vm prepare-libvirt <DOMAIN>` before QEMU starts so persisted `<geforce-sriov:vgpu>` types and `vgpu_params` are applied cleanly on every start. Existing custom user hooks are never overwritten; `setup` prints the one-line call to add manually.
+- **Boot and shutdown persistence:** At host boot, `geforce-sriov-activate` restores sysfs types from domain `<geforce-sriov:vgpu>` metadata, and `geforce-sriov-retype.path` watches `/run/libvirt/qemu` (alongside `/run/qemu-server`) to restore `vgpu_params` after VM shutdown.
+- **ISO and validation parity:** `vm detach --eject-iso` removes the guest-tools media alongside `<geforce-sriov:vgpu>` entries, `vm iso --update` replaces media on an existing CD-ROM device in place, and `vm check` recognizes `<os firmware='efi'>`, `<hostdev type='mdev'>`, and `<sysinfo type='fwcfg'>` while warning on QXL video, missing Hyper-V enlightenments, or unbound VFs.
 
 ### Plain QEMU
 
@@ -95,7 +98,7 @@ Zero-patch VF Resizable BAR (`--vf-bar1 auto`, enabled by default) expands each 
 
 - **Blackwell:** `64 MiB` to `16 GiB` per VF via standard PCIe extended capability `0x0024`.
 - **Ada and Ampere:** `64 MiB` to `32 GiB` per VF via BAR0 VF BAR1 sizing (with ARI enabled).
-- **Persistence:** `activate` writes `override_bar1_size=1` to each VF's `nvidia/vgpu_params` sysfs file, and `geforce-sriov-retype.path` re-applies it across Proxmox VE VM stop/start cycles.
+- **Persistence:** `activate` writes `override_bar1_size=1` to each VF's `nvidia/vgpu_params` sysfs file, and `geforce-sriov-retype.path` re-applies it across Proxmox VE and libvirt VM stop/start cycles.
 
 ```sh
 # Override VF BAR1 size globally or for one GPU (power-of-two 64m..32g)
@@ -114,7 +117,7 @@ For VMs with **16 GiB or larger VF BAR1** (or multi-vGPU VMs whose combined VF B
 args: -fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=65536
 ```
 
-In libvirt XML, pass the equivalent `<qemu:arg>` pair inside `<qemu:commandline>`.
+In libvirt XML, pass the equivalent `<sysinfo type='fwcfg'>` entry or `<qemu:arg>` pair inside `<qemu:commandline>`.
 
 ## Live migration and checkpointing
 
@@ -191,12 +194,12 @@ On a **Blackwell vGPU running NVIDIA vGPU 21.x (Windows driver 62x.xx)**, `gefor
 - `install.cmd` backs up prior values to `%ProgramData%\geforce-sriov\hags.xml`, writes both DWORDs, and reads them back. **Restart Windows** for both values to take effect.
 - Upgrading a standard or MIG Blackwell guest from `0.6.0` (`HwSchMode=1`) to `0.6.1` (`HwSchMode=2`) updates `HwSchMode` cleanly while preserving the original pre-install backup for uninstall.
 - `HwSchMode` is guest-wide (applies to every display adapter in the VM). Ada, Ampere, and 19.x guests are not modified.
-- **Check from Proxmox host:** if the VM runs the QEMU guest agent, run:
+- **Check from host (Proxmox VE or libvirt):** if the VM runs the QEMU guest agent, run:
   ```sh
-  sudo geforce-sriov status --windows-vm <VMID>
-  sudo geforce-sriov report --windows-vm <VMID>
+  sudo geforce-sriov status --windows-vm <ID|NAME>
+  sudo geforce-sriov report --windows-vm <ID|NAME>
   ```
-  `status --windows-vm` accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi=1` is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host guard active.
+  `status --windows-vm` works on both Proxmox VE (via `qm guest exec`) and libvirt (via `virsh qemu-agent-command`). It accepts `HwSchMode=2` across both standard and MIG Blackwell guests when host `gs_gb20x_gfxp_wfi=1` is active (as well as `HwSchMode=1`), and warns if `RmDisableVgpuHwsBypass=1` is missing or if `HwSchMode=2` is used without the host guard active.
 - **Revert:** run `uninstall.cmd /keepdriver` and accept the scheduling restore step (values you manually changed later are left untouched).
 
 ## Guest tools ISO

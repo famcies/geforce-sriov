@@ -71,8 +71,10 @@ func setupFakeDriverHost(t *testing.T, kernel, driverVer, modExt string) *sys.Fa
 	fh.AddFile(srcBase+"/Kbuild", "obj-m := nvidia.o\n")
 	fh.AddFile(srcBase+"/nvidia/nv-kernel.o_binary", "STOCK-OBJ-BYTES")
 	fh.AddFile(srcBase+"/nvidia/nv.c", sampleNVC)
+	fh.AddFile(srcBase+"/nvidia/nv-pci.c", sampleNVPciC)
 	fh.AddFile(srcBase+"/nvidia/os-interface.c", sampleOSInterfaceC)
 	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+	fh.AddFile(srcBase+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
 	fh.AddFileBytes(srcBase+"/pahole.sh", []byte("#!/bin/sh\nexit 0\n"), 0o644)
 
 	stockModPath := "/lib/modules/" + kernel + "/updates/dkms/nvidia" + modExt
@@ -264,7 +266,7 @@ func TestObs1_FastPathAlwaysRepairsMissingModprobe(t *testing.T) {
 		t.Fatalf("initial Prepare should have built module")
 	}
 	if patcher.patchObjCalls != 1 || patcher.compareCalls != 1 || patcher.abiCalls != 1 {
-		t.Fatalf("expected 1 patch, 1 compare (pre-link nv-kernel.o_binary; OpenCScheduler=true skips post-link nvidia.ko), 1 abi call, got %+v", patcher)
+		t.Fatalf("expected 1 patch, 1 compare (pre-link nv-kernel.o_binary; open-C guards skip post-link nvidia.ko), 1 abi call, got %+v", patcher)
 	}
 
 	// Verify modprobe.d files created on first run (D-DEFAULT-DC-WS defaults dc_unlocks=on, p2p=on, vf_bar1=auto).
@@ -1111,6 +1113,12 @@ const sampleNVC = "" +
 	"\n" +
 	"static void __exit nvidia_exit_module(void)\n" +
 	"{\n" +
+	"\n" +
+	"    nv_drivers_exit();\n" +
+	"\n" +
+	"    nv_module_exit(sp);\n" +
+	"\n" +
+	"    nv_caps_imex_exit();\n" +
 	"}\n" +
 	"\n" +
 	"int\n" +
@@ -1164,6 +1172,53 @@ const sampleNVC = "" +
 	"        // set another timeout 1 sec in the future:\n" +
 	"        mod_timer(&nvl->rc_timer.kernel_timer, jiffies + HZ);\n" +
 	"    }\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_suspend(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action,\n" +
+	"    NvBool is_procfs_suspend\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"static NV_STATUS\n" +
+	"nvidia_resume(\n" +
+	"    struct device *dev,\n" +
+	"    nv_pm_action_t pm_action\n" +
+	")\n" +
+	"{\n" +
+	"    return NV_OK;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_suspend(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    struct pci_dev *pci_dev = to_pci_dev(dev);\n" +
+	"    nv_linux_state_t *nvl = pci_get_drvdata(pci_dev);\n" +
+	"    nv_state_t *nv = NV_STATE_PTR(nvl);\n" +
+	"    return err;\n" +
+	"}\n" +
+	"\n" +
+	"int nv_pmops_runtime_resume(\n" +
+	"    struct device *dev\n" +
+	")\n" +
+	"{\n" +
+	"    int err = 0;\n" +
+	"    return err;\n" +
+	"}\n"
+
+const sampleNVPciC = "" +
+	"static void\n" +
+	"nv_pci_shutdown(struct pci_dev *pci_dev)\n" +
+	"{\n" +
+	"    nv_linux_state_t *nvl = pci_get_drvdata(pci_dev);\n" +
+	"    if (!nvl || (nvl->pci_dev != pci_dev))\n" +
+	"        return;\n" +
 	"}\n"
 
 const sampleDRMC = "" +
@@ -1683,6 +1738,10 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded vgpu-vfio-default-params.patch: %v", err)
 	}
+	vgpuVFIOMigStateV1, err := defaultSourcePatchReader("vgpu-vfio-mig-state.patch")
+	if err != nil {
+		t.Fatalf("read embedded vgpu-vfio-mig-state.patch: %v", err)
+	}
 
 	patches := map[string][]byte{
 		"client-accept.patch":             clientPatchV1,
@@ -1691,6 +1750,7 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		"hags-gb20x-gfxp-wfi.patch":       hagsGFXPWFIPatchV1,
 		"os-free-mem-vmalloc-guard.patch": osFreeMemPatchV1,
 		"vgpu-vfio-default-params.patch":  vgpuVFIOPatchV1,
+		"vgpu-vfio-mig-state.patch":       vgpuVFIOMigStateV1,
 	}
 	reader := func(name string) ([]byte, error) {
 		return patches[name], nil
@@ -1727,6 +1787,12 @@ func TestPatchsetHash_EmbeddedSourcePatchesInvalidateCache(t *testing.T) {
 		t.Fatalf("changing vgpu-vfio-default-params.patch did not change patchset_sha256")
 	}
 	patches["vgpu-vfio-default-params.patch"] = vgpuVFIOPatchV1
+	patches["vgpu-vfio-mig-state.patch"] = append(append([]byte(nil), vgpuVFIOMigStateV1...), []byte("\n")...)
+	hVFIOMigChanged := CombinePatchsetHash("binhash", ComputeSourcePatchesHash(cfg, "620.70.04", "620.73.04", reader))
+	if hVFIOMigChanged == hBase {
+		t.Fatalf("changing vgpu-vfio-mig-state.patch did not change patchset_sha256")
+	}
+	patches["vgpu-vfio-mig-state.patch"] = vgpuVFIOMigStateV1
 
 	// End-to-end Prepare fast-path cache invalidation when client-accept.patch changes.
 	p := &fakePatcher{}
@@ -2168,8 +2234,10 @@ func TestStalePartialDriverSource_DetectIgnoresAndPrepareEnforcesGuardAndRunsIns
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/Kbuild", "obj-m := nvidia.o\n")
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv-kernel.o_binary", "FRESH-620-OBJ")
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv.c", sampleNVC)
+				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/nv-pci.c", sampleNVPciC)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia/os-interface.c", sampleOSInterfaceC)
 				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/nvidia-vgpu-vfio.c", sampleVGPUVFIOC)
+				fh.AddFile("/usr/src/nvidia-"+ver620+"/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c", sampleVGPUVFIOPciCoreC)
 				fh.AddFileBytes("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so."+ver620, []byte("STOCK-PLUGIN-"+ver620), 0o755)
 				fh.AddSymlink("/usr/lib/x86_64-linux-gnu/libnvidia-vgpu.so", "libnvidia-vgpu.so."+ver620)
 				return sys.ExecResult{}, nil
@@ -2480,18 +2548,18 @@ func TestBuildPatchPlan_V060FeaturesAndMatrix(t *testing.T) {
 
 	// 1. Mixed Ada + Blackwell with defaults: VFCountCfg=true, NeedVFCount=false,
 	//    HetShortfall=true, LiveMigration=true, DCUnlocks=true,
-	//    SkipBinaryScheduler=true (OpenCScheduler default ON);
+	//    SkipBinaryScheduler=false (default zero-timer binary scheduler / nopmudis);
 	//    BlackwellMIG=true and P2P=on on R620, BlackwellMIG=false and P2P=off on R580.
 	cfgMix := config.Default()
 	cfgMix.BDFs = []devices.BDF{adaBDF, bwBDF}
 	p620 := BuildPatchPlan(620, []CardInfo{adaCard, bwCard}, cfgMix)
 	if !p620.VFCountCfg || p620.NeedVFCount || !p620.HetShortfall || !p620.LiveMigration || !p620.DCUnlocks ||
-		!p620.BlackwellMIG || !p620.SkipBinaryScheduler || p620.P2P != config.P2POn {
+		!p620.BlackwellMIG || p620.SkipBinaryScheduler || p620.P2P != config.P2POn {
 		t.Fatalf("mixed Ada+Blackwell R620 plan = %+v", p620)
 	}
 	p580 := BuildPatchPlan(580, []CardInfo{adaCard, bwCard}, cfgMix)
 	if !p580.VFCountCfg || p580.NeedVFCount || !p580.HetShortfall || !p580.LiveMigration || !p580.DCUnlocks ||
-		p580.BlackwellMIG || !p580.SkipBinaryScheduler || p580.P2P != config.P2POff {
+		p580.BlackwellMIG || p580.SkipBinaryScheduler || p580.P2P != config.P2POff {
 		t.Fatalf("mixed Ada+Blackwell R580 plan = %+v (expected P2P=off and BlackwellMIG=false on R580)", p580)
 	}
 
@@ -2694,18 +2762,18 @@ func TestPrepare_BuildRecordFastPathInvalidation_V060FlagsAndOpenCScheduler(t *t
 	cfg := config.Default()
 	cfg.BDFs = []devices.BDF{adaBDF, bwBDF}
 
-	// 1. Baseline build persists all new BuildRecord flags (including OpenCScheduler=true default).
+	// 1. Baseline build persists all new BuildRecord flags (including OpenCScheduler=false default -> binary scheduler).
 	res, err := Prepare(ctx, fh, PrepareOptions{Config: cfg, Cards: cards, Patcher: p, SourcePatchReader: reader})
 	if err != nil || res.AlreadyPrepared {
 		t.Fatalf("baseline Prepare failed: res=%+v err=%v", res, err)
 	}
 	if !res.Record.VFCountCfg || res.Record.VFCount || !res.Record.LiveMigration || !res.Record.DCUnlocks ||
-		!res.Record.BlackwellMIG || !res.Record.HetShortfall || !res.Record.OpenCScheduler ||
-		!p.lastPlan.SkipBinaryScheduler || res.Record.SourcePatchesSHA256 == "" || !sawOpenCSchedInNVC {
+		!res.Record.BlackwellMIG || !res.Record.HetShortfall || res.Record.OpenCScheduler ||
+		p.lastPlan.SkipBinaryScheduler || res.Record.SourcePatchesSHA256 == "" || sawOpenCSchedInNVC {
 		t.Fatalf("unexpected baseline BuildRecord flags: rec=%+v plan=%+v sawOpenC=%v", res.Record, p.lastPlan, sawOpenCSchedInNVC)
 	}
 	if p.compareCalls != 1 {
-		t.Fatalf("baseline OpenCScheduler=true expected 1 CompareText call (pre-link obj only), got %d", p.compareCalls)
+		t.Fatalf("baseline OpenCScheduler=false expected 1 CompareText call (pre-link obj only), got %d", p.compareCalls)
 	}
 	wantCalls := 1
 
@@ -2761,6 +2829,19 @@ func TestPrepare_BuildRecordFastPathInvalidation_V060FlagsAndOpenCScheduler(t *t
 			},
 		},
 		{
+			name:   "OpenCScheduler_on",
+			mutate: func(c *config.Config) { c.OpenCScheduler = true },
+			check: func(r config.BuildRecord, plan PatchPlan) error {
+				if !r.OpenCScheduler || !plan.SkipBinaryScheduler || r.SourcePatchesSHA256 == "" {
+					return fmt.Errorf("expected OpenCScheduler=true SkipBinaryScheduler=true non-empty SourcePatchesSHA256, got rec=%+v plan=%+v", r, plan)
+				}
+				if !sawOpenCSchedInNVC {
+					return fmt.Errorf("cprm-nostall-nvc.patch was not applied to nvidia/nv.c")
+				}
+				return nil
+			},
+		},
+		{
 			name:   "OpenCScheduler_off_fallback_to_binary_scheduler",
 			mutate: func(c *config.Config) { c.OpenCScheduler = false },
 			check: func(r config.BuildRecord, plan PatchPlan) error {
@@ -2774,14 +2855,11 @@ func TestPrepare_BuildRecordFastPathInvalidation_V060FlagsAndOpenCScheduler(t *t
 			},
 		},
 		{
-			name:   "OpenCScheduler_on",
+			name:   "OpenCScheduler_re_enabled",
 			mutate: func(c *config.Config) { c.OpenCScheduler = true },
 			check: func(r config.BuildRecord, plan PatchPlan) error {
-				if !r.OpenCScheduler || !plan.SkipBinaryScheduler || r.SourcePatchesSHA256 == "" {
-					return fmt.Errorf("expected OpenCScheduler=true SkipBinaryScheduler=true non-empty SourcePatchesSHA256, got rec=%+v plan=%+v", r, plan)
-				}
-				if !sawOpenCSchedInNVC {
-					return fmt.Errorf("cprm-nostall-nvc.patch was not applied to nvidia/nv.c")
+				if !r.OpenCScheduler || !plan.SkipBinaryScheduler || !sawOpenCSchedInNVC {
+					return fmt.Errorf("expected OpenCScheduler=true SkipBinaryScheduler=true sawOpenC=true, got rec=%+v plan=%+v saw=%v", r, plan, sawOpenCSchedInNVC)
 				}
 				return nil
 			},
@@ -2992,6 +3070,19 @@ int nv_vgpu_vfio_create(vgpu_dev_t *vgpu_dev, struct pci_dev *pdev, NvU32 vgpu_t
 #endif
 `
 
+const sampleVGPUVFIOPciCoreC = `int nv_vfio_pci_get_device_state(struct vfio_device *core_vdev,
+                             enum vfio_device_mig_state *curr_state)
+{
+    vgpu_dev_t *vgpu_dev = nv_vfio_pci_get_vgpu(core_vdev);
+    if (!vgpu_dev)
+        return -EINVAL;
+
+    *curr_state = vgpu_dev->migration_info.vfio_device_state;
+
+    return 0;
+}
+`
+
 func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	ctx := context.Background()
 	adaBDF, _ := devices.ParsePF("0000:03:00.0")
@@ -3021,13 +3112,17 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	// 2. Prepare applies vgpu-vfio-default-params.patch, backs up stock nvidia-vgpu-vfio.ko,
 	//    and never overwrites the stock backup on subsequent rebuilds!
 	fhBuild := setupFakeDriverHost(t, "7.0.14-16-pve", "620.70.04", ".ko")
-	var sawPatchedVFIO, sawOSFreeMemGuard bool
+	var sawPatchedVFIO, sawPatchedVFIOMigState, sawOSFreeMemGuard bool
 	baseExec := fhBuild.ExecEnvHandler
 	fhBuild.ExecEnvHandler = func(env []string, dir, name string, args []string) (sys.ExecResult, error) {
 		if name == "make" {
 			if b, err := fhBuild.ReadFile(filepath.Join(dir, "nvidia-vgpu-vfio", "nvidia-vgpu-vfio.c")); err == nil {
 				sawPatchedVFIO = strings.Contains(string(b), "gs_apply_default_vgpu_params(vgpu_dev, parent_device);") &&
 					strings.Contains(string(b), "module_param_cb(default_vgpu_params")
+			}
+			if b, err := fhBuild.ReadFile(filepath.Join(dir, "nvidia-vgpu-vfio", "vgpu-vfio-pci-core.c")); err == nil {
+				sawPatchedVFIOMigState = strings.Contains(string(b), "*curr_state = vgpu_dev->migration_info.vfio_state;") &&
+					!strings.Contains(string(b), "vfio_device_state")
 			}
 			if b, err := fhBuild.ReadFile(filepath.Join(dir, "nvidia", "os-interface.c")); err == nil {
 				sawOSFreeMemGuard = strings.Contains(string(b), "if (unlikely(is_vmalloc_addr(address)))") &&
@@ -3051,6 +3146,9 @@ func TestSyncModprobe_DefaultVGPUParamsAndStockVFIOBackup(t *testing.T) {
 	}
 	if !sawPatchedVFIO {
 		t.Fatalf("expected vgpu-vfio-default-params.patch applied to nvidia-vgpu-vfio/nvidia-vgpu-vfio.c before kbuild")
+	}
+	if !sawPatchedVFIOMigState {
+		t.Fatalf("expected vgpu-vfio-mig-state.patch applied to nvidia-vgpu-vfio/vgpu-vfio-pci-core.c before kbuild")
 	}
 	if !sawOSFreeMemGuard {
 		t.Fatalf("expected os-free-mem-vmalloc-guard.patch applied to nvidia/os-interface.c before kbuild")

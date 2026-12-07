@@ -108,7 +108,9 @@ function Install-NvidiaDriver($src) {   # $true when NVIDIA's installer succeede
 		Write-Host "Running NVIDIA's installer: `"$setupExe`" $($setupArgs -join ' ')"
 		$r = Start-Program $setupExe $setupArgs
 		if ($r -notin 0, 1, 3010) { Write-Host "NVIDIA's installer failed (exit $r)."; $script:rc = $r; return $false }
-		if ($r -in 1, 3010) { Write-Host "NVIDIA's installer asks for a restart: restart Windows after this run." }
+		$script:installedVersion = $src.Version
+		$script:setupRebootPending = ($r -in 1, 3010)
+		if ($script:setupRebootPending) { Write-Host "NVIDIA's installer asks for a restart: restart Windows after this run." }
 		$script:done += "NVIDIA's guest driver $($src.Version) installed from $($src.Path)"
 		$script:restart = $true
 		$true
@@ -287,6 +289,9 @@ function Invoke-DriverBlockStep {
 	Add-DriverBlock $ids
 	$script:done += 'driver installs for the NVIDIA vGPU device blocked'
 }
+function Add-AppliedSetting($entry) {
+	if ($script:appliedSettings -notcontains $entry) { $script:appliedSettings += $entry }
+}
 function Write-Summary {
 	if ($script:lifted) { $script:skipped += 'the block on driver installs is lifted; run install.cmd again' }
 	Write-Host ''
@@ -295,7 +300,13 @@ function Write-Summary {
 	if ($script:kept.Count) { Write-Host 'Already in place:'; $script:kept | ForEach-Object { Write-Host "  - $_" } }
 	if ($script:skipped.Count) { Write-Host 'Skipped:'; $script:skipped | ForEach-Object { Write-Host "  - $_" } }
 	if (-not ($script:done.Count + $script:kept.Count + $script:skipped.Count)) { Write-Host 'Nothing to do.' }
+	if (-not $doUninstall -and $script:appliedSettings.Count) {
+		Write-Host "Applied registry settings: $($script:appliedSettings -join ', ')"
+	}
 	if ($script:restart) { Write-Host 'Restart Windows to finish.' } else { Write-Host 'No VM restart is needed unless a message above asked for one.' }
+	if (-not $doUninstall -and ($script:done.Count -or $script:kept.Count)) {
+		Write-Host 'Verify after restart: powershell -ExecutionPolicy Bypass -File windows\driver-setting.ps1 status  and  nvidia-smi'
+	}
 	Write-Host 'The tools do not modify the guest kernel driver, and nothing of theirs keeps running.'
 }
 function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an installed driver
@@ -326,13 +337,31 @@ function Select-ExistingAction($cur, $src, $plan) {   # r, p or s for an install
 	}
 }
 function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and one record, however many adapters qualify
-	$needed = -not $Undo -and (Test-HagsNeeded @(Get-NvDisplayDevices))
-	if (-not $needed -and -not $Undo) { return }   # Ada, Ampere, 19.x or no vGPU driver: left as it is
+	$devs = @(Get-NvDisplayDevices)
+	$expectedVer = if ($script:setupRebootPending -and $script:installedVersion) { $script:installedVersion } else { '' }
+	$hagsCache = @{}
+	$needed = -not $Undo -and (Test-HagsNeeded $devs -ExpectedVersion $expectedVer -Cache $hagsCache)
+	if (-not $needed -and -not $Undo) {
+		$bwDevs = @($devs | Where-Object { Test-BlackwellDevice $_ })
+		if ($bwDevs.Count -gt 0) {
+			$reason = Get-HagsSkipReason $bwDevs -ExpectedVersion $expectedVer -Cache $hagsCache
+			Write-Host "WARNING: Skipping Blackwell HAGS settings (HwSchMode=2, RmDisableVgpuHwsBypass=1): $reason."
+			$script:skipped += "Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1): $reason"
+		}
+		return
+	}
 	$record = Get-HagsRecord
 	$recorded = Test-Path -LiteralPath $record
 	$action = Get-HagsAction $needed $Undo $recorded $(if ($needed) { Get-HagsCurrent }) $HAGS_VALUES
 	$on = 'Blackwell GPU scheduling settings (HwSchMode=2, RmDisableVgpuHwsBypass=1)'
-	if (-not $action) { if ($needed) { $script:kept += $on }; return }
+	if (-not $action) {
+		if ($needed) {
+			$script:kept += $on
+			Add-AppliedSetting 'HwSchMode=2'
+			Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
+		}
+		return
+	}
 	Write-Host ''
 	Write-Host 'Step: GPU scheduling for the Blackwell vGPU'
 	if ($action -eq 'apply') {
@@ -358,7 +387,12 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 	}
 	# Read again after the prompt, so the saved originals are what the registry holds now.
 	$current = Get-HagsCurrent
-	if (Test-HagsSet $current $HAGS_VALUES) { $script:kept += $on; return }
+	if (Test-HagsSet $current $HAGS_VALUES) {
+		$script:kept += $on
+		Add-AppliedSetting 'HwSchMode=2'
+		Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
+		return
+	}
 	$failed = @(Invoke-HagsApply $record $recorded $current $HAGS_VALUES)
 	if ($failed.Count) {
 		Write-Host "$($failed -join ' and ') did not read back as set, so scheduling is not configured. Run install.cmd again; uninstall puts the previous values back."
@@ -369,6 +403,8 @@ function Invoke-HagsStep([switch]$Undo) {   # guest-wide: one pair of values and
 	Write-Host 'Restart Windows to apply it.'
 	$script:restart = $true
 	$script:done += $on
+	Add-AppliedSetting 'HwSchMode=2'
+	Add-AppliedSetting 'RmDisableVgpuHwsBypass=1'
 }
 function Invoke-SettingStep {
 	$devs = @(Get-NvDisplayDevices)
@@ -382,12 +418,20 @@ function Invoke-SettingStep {
 	Invoke-HagsStep
 	Write-Host ''
 	Write-Host 'Step: the driver setting'
-	if (-not (Test-GspNeeded)) { Write-Host 'Already set.'; $script:kept += 'driver setting'; return }
+	if (-not (Test-GspNeeded)) {
+		Write-Host 'Already set.'
+		$script:kept += "driver setting ($NAME=0)"
+		Add-AppliedSetting "$NAME=0"
+		return
+	}
 	Write-Host "Changes: sets $NAME=0 in the registry keys of every NVIDIA display adapter Windows knows (also those not present now) and of the nvlddmkm service, then restarts the present adapters."
 	Write-Host 'Solves: without it the adapter shows Code 43 and the GPU does not work.'
 	Write-Host "Needed here because this host runs NVIDIA's driver with its resource manager on the host CPU."
 	if (Confirm-Step 'Without this setting the GPU will not work in this guest.') {
-		if ((Invoke-GspApply -ForcePatch:$doForcePatch) -eq 0) { $script:done += 'driver setting' } else { $script:rc = 1; $script:skipped += 'driver setting (it failed, see above)' }
+		if ((Invoke-GspApply -ForcePatch:$doForcePatch -SkipHags) -eq 0) {
+			$script:done += "driver setting ($NAME=0)"
+			Add-AppliedSetting "$NAME=0"
+		} else { $script:rc = 1; $script:skipped += 'driver setting (it failed, see above)' }
 	} else { $script:skipped += 'driver setting (the GPU will not work in this guest)' }
 }
 function Test-GspNeeded {   # any key that does not hold every DWORD of the step (see driver-setting.ps1)
@@ -458,6 +502,7 @@ function Invoke-Uninstall {
 }
 function Invoke-Install {
 	$script:all = $doYes; $script:restart = $false; $script:lifted = $false
+	$script:installedVersion = $null; $script:setupRebootPending = $false; $script:appliedSettings = @()
 	$script:done = @(); $script:kept = @(); $script:skipped = @(); $script:rc = 0
 	if ($doUninstall) { Write-Host "geforce-sriov guest tools: this removes files and settings in the guest." }
 	else { Write-Host "geforce-sriov guest tools: this installs NVIDIA's guest driver when needed and changes files and settings in the guest." }
@@ -514,10 +559,22 @@ function Invoke-Install {
 			$script:rc = 1; Write-Summary; return
 		}
 		$ampereOnly = -not $doForcePatch -and (Test-AmpereOnlyDevices @(Get-NvDisplayDevices))
+		$planDeferred = $false
 		if ($action -ne 's' -and -not $ampereOnly) {
 			if (-not $plan) { $plan = Get-DriversPlan $tmp }
-			if ($plan.Unrecognized) { $script:skipped += 'driver files (this NVIDIA driver version is not recognized; the guest tools have nothing to apply)' }
-			if ($plan.Rc -ne 0) {
+			$stalePreReboot = ($script:setupRebootPending -and $script:installedVersion -and $plan.Rc -eq 0 -and $plan.Version -and ($plan.Version -ne $script:installedVersion))
+			if ($stalePreReboot -or ($plan.Rc -ne 0 -and $script:setupRebootPending -and -not $plan.Mismatch.Count)) {
+				$planDeferred = $true
+				Write-Host ''
+				Write-Host 'Step: the driver files'
+				if ("$script:installedVersion" -match '^62\d\.') {
+					Write-Host "Driver $script:installedVersion needs no driver file patches and is pending a restart. All required registry settings are still applied now; a single reboot completes installation."
+					$script:kept += "driver files (driver $script:installedVersion needs no file patches; single reboot completes installation)"
+				} else {
+					Write-Host "Driver $script:installedVersion is pending a restart so its files cannot be inspected yet. Registry settings are still applied now; restart Windows and re-run install.cmd once so driver file patching finishes."
+					$script:skipped += "driver files (reboot pending after installing $script:installedVersion; restart Windows and re-run install.cmd once so file patching finishes)"
+				}
+			} elseif ($plan.Rc -ne 0) {
 				Write-Host ''
 				Write-Host 'Step: the driver files'
 				if ($plan.Mismatch.Count) {
@@ -527,10 +584,12 @@ function Invoke-Install {
 					$script:skipped += 'every step (the driver files do not match; nothing was changed)'
 				} else { $script:skipped += 'every step (the driver files could not be checked; nothing was changed)' }
 				$script:rc = 1; Write-Summary; return
+			} else {
+				if ($plan.Unrecognized) { $script:skipped += 'driver files (this NVIDIA driver version is not recognized; the guest tools have nothing to apply)' }
+				foreach ($n in $plan.Already) { $script:kept += "$n already patched" }
+				foreach ($s in $plan.Skipped) { $script:skipped += "$($s.Name) (does not match the expected binary pattern for driver $($plan.Version) ($($s.Reason)); left unchanged)" }
+				foreach ($n in $plan.Unchanged) { $script:kept += "$n needs no change on driver $($plan.Version)" }
 			}
-			foreach ($n in $plan.Already) { $script:kept += "$n already patched" }
-			foreach ($s in $plan.Skipped) { $script:skipped += "$($s.Name) (does not match the expected binary pattern for driver $($plan.Version) ($($s.Reason)); left unchanged)" }
-			foreach ($n in $plan.Unchanged) { $script:kept += "$n needs no change on driver $($plan.Version)" }
 		}
 		Invoke-SettingStep
 		if ($ampereOnly) {
@@ -540,7 +599,7 @@ function Invoke-Install {
 				Write-Host "Ampere-only NVIDIA GPU detected: NVIDIA's stock guest driver needs no driver file patches on Ampere. Pass -ForcePatch to apply them anyway."
 				$script:skipped += 'driver files (Ampere-only guest: stock driver needs no guest patches; use -ForcePatch to override)'
 			}
-		} elseif ($action -ne 's') {
+		} elseif ($action -ne 's' -and -not $planDeferred) {
 			Invoke-FilesStep @($plan.Items)
 		}
 		Invoke-FastStartupStep

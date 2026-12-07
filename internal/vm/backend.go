@@ -40,14 +40,22 @@ var ErrUnsupportedOp = errors.New("operation requires a VM manager; use --print 
 
 // Attachment describes one PCI passthrough / vGPU VF attachment on a VM.
 type Attachment struct {
-	Slot        string      // e.g. "hostpci0" on Proxmox or alias/index on libvirt
-	VF          devices.BDF // canonical lowercase VF address (zero if unresolved mapping)
-	MdevType    int         // Proxmox mdev=nvidia-<N> type ID (0 if plain passthrough)
-	PCIe        bool        // pcie=1 on Proxmox
-	Managed     bool        // libvirt managed='yes' (invalid for NVIDIA vGPU VFs)
-	ViaMapping  bool        // Proxmox PCI resource mapping
-	MappingName string      // Proxmox mapping name when ViaMapping is true
-	ViaArgs     bool        // Proxmox args: -device vfio-pci
+	Slot          string      // e.g. "hostpci0" on Proxmox or alias/index on libvirt
+	VF            devices.BDF // canonical lowercase VF address (zero if unresolved mapping)
+	MdevType      int         // Proxmox mdev=nvidia-<N> or libvirt mdev type ID (0 if plain passthrough)
+	PCIe          bool        // pcie=1 on Proxmox
+	Managed       *bool       // nil on Proxmox; non-nil on libvirt PCI hostdev (true = managed='yes', invalid for NVIDIA vGPU VFs)
+	ViaMdev       bool        // libvirt <hostdev type='mdev'>
+	MdevUUID      string      // libvirt mdev UUID when ViaMdev is true
+	PersistedType int         // persisted vGPU type from <geforce-sriov:vgpu> on libvirt or mdev=nvidia-T on Proxmox
+	ViaMapping    bool        // Proxmox PCI resource mapping
+	MappingName   string      // Proxmox mapping name when ViaMapping is true
+	ViaArgs       bool        // Proxmox args: -device vfio-pci
+}
+
+// IsManaged reports whether a libvirt PCI hostdev explicitly has managed='yes'.
+func (a Attachment) IsManaged() bool {
+	return a.Managed != nil && *a.Managed
 }
 
 // DriveSlot describes a disk or optical drive slot on a VM.
@@ -77,8 +85,13 @@ type VMInfo struct {
 	ISOAttached   bool
 	ISOSlot       string
 	ISOPath       string
-	HasOVMFMMIO64 bool   // true if opt/ovmf/X-PciMmio64Mb is configured in QEMU args / libvirt commandline
+	HasOVMFMMIO64 bool   // true if opt/ovmf/X-PciMmio64Mb is configured in QEMU args / libvirt commandline / fwcfg
 	QEMUArgs      string // raw Proxmox args: value (preserved when emitting MMIO64 hints)
+	VideoModel    string // e.g. "qxl", "virtio", "std", "vga", "none"
+	Shmem         string // e.g. "looking-glass:64M" or "ivshmem:64M"
+	HasHyperV     bool   // true if Hyper-V enlightenments are configured
+	KVMHidden     bool   // true if KVM hidden state is configured (<kvm><hidden state='on'/> or cpu hidden=1)
+	HasQGA        bool   // true if QEMU Guest Agent channel/option is configured
 }
 
 // VMDetail holds full inspected configuration for a single VM.
@@ -417,6 +430,36 @@ func ReadVFPowerControl(h sys.Host, vf devices.BDF) string {
 func WriteVFPowerOn(h sys.Host, vf devices.BDF) error {
 	p := h.SysfsPath("bus", "pci", "devices", vf.String(), "power", "control")
 	return h.WriteFile(p, []byte("on\n"), 0o644)
+}
+
+// ReadVFParams returns the trimmed contents of nvidia/vgpu_params for vf, or "".
+func ReadVFParams(h sys.Host, vf devices.BDF) string {
+	s, _ := sys.ReadTrimmed(h, h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params"))
+	return s
+}
+
+// WriteVFParams writes payload (with mandatory trailing newline) to vf's nvidia/vgpu_params.
+func WriteVFParams(h sys.Host, vf devices.BDF, payload string) error {
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return nil
+	}
+	p := h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
+	return h.WriteFile(p, []byte(payload+"\n"), 0o644)
+}
+
+// ReadDefaultVGPUParams returns the live nvidia_vgpu_vfio module default_vgpu_params
+// sysfs parameter value and whether the parameter file exists.
+func ReadDefaultVGPUParams(h sys.Host) (string, bool) {
+	p := h.SysfsPath("module", "nvidia_vgpu_vfio", "parameters", "default_vgpu_params")
+	if _, err := h.Stat(p); err != nil {
+		return "", false
+	}
+	s, err := sys.ReadTrimmed(h, p)
+	if err != nil {
+		return "", true
+	}
+	return s, true
 }
 
 const (

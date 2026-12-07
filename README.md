@@ -19,8 +19,9 @@ flowchart LR
 > - All modifications are **software-only** and **fully reversible**. Changes are **minimal, targeted, and applied once at installation**.
 > - **No** firmware flashing, **no** additional background services, **no** live memory patching, and **no** runtime kernel hooks.
 > - **Guest kernel drivers remain untouched** with their **original NVIDIA digital signatures**, and all host changes are backed up and reversible via `sudo geforce-sriov uninstall`.
->
-> NVIDIA vGPU software and licenses are **not** included.
+
+> [!WARNING]
+> **NVIDIA vGPU software and licenses are not included.** Obtaining the NVIDIA vGPU driver bundle and licenses is your responsibility.
 
 > [!NOTE]
 > **Status: beta.** Tested across Ampere, Ada, and Blackwell on Linux KVM. Please file a [compatibility report](https://github.com/noon-at-cgn/geforce-sriov/issues/new?template=compatibility-report.yml) using `sudo geforce-sriov report` whether your hardware works or not.

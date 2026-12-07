@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 
@@ -23,8 +24,14 @@ const (
 )
 
 // RunCommand dispatches `geforce-sriov vm <subcommand> [args...]`.
-// Subcommands: list, check, attach, detach, iso, types.
+// Subcommands: list, check, attach, detach, iso, types, prepare-libvirt.
 func RunCommand(ctx context.Context, h sys.Host, cfg config.Config, args []string, stdout, stderr io.Writer) int {
+	return RunCommandWithStdin(ctx, h, cfg, args, nil, stdout, stderr)
+}
+
+// RunCommandWithStdin dispatches `geforce-sriov vm <subcommand> [args...]` with an optional stdin stream
+// (used by `vm prepare-libvirt` when invoked by a libvirt QEMU hook).
+func RunCommandWithStdin(ctx context.Context, h sys.Host, cfg config.Config, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Allow --hypervisor before the subcommand as well as after it.
 	var globalHV string
 	args, globalHV = extractLeadingHypervisor(args)
@@ -50,6 +57,8 @@ func RunCommand(ctx context.Context, h sys.Host, cfg config.Config, args []strin
 		return cmdISO(ctx, h, cfg, globalHV, rest, stdout, stderr)
 	case "types":
 		return cmdTypes(ctx, h, cfg, rest, stdout, stderr)
+	case "prepare-libvirt":
+		return cmdPrepareLibvirt(ctx, h, cfg, rest, stdin, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "geforce-sriov: unknown vm subcommand %q\n", sub)
 		printVMUsage(stderr)
@@ -67,6 +76,7 @@ Subcommands:
   detach <VM> [--vf ADDR | --all]      Detach vGPU VF(s) from a VM
   iso [<VM>] [options]                 Attach, eject, or build the combined guest-tools ISO
   types [--gpu ADDR]                   List offered vGPU types per GPU
+  prepare-libvirt <DOMAIN>             Hook helper: apply persisted <geforce-sriov:vgpu> types before QEMU start
 
 Common options:
   --hypervisor proxmox|libvirt|qemu    Override hypervisor auto-detection
@@ -259,6 +269,12 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 	if detail.IsWindows && (detail.Localtime == nil || !*detail.Localtime) {
 		warns = append(warns, "Windows VM does not have localtime enabled; enable localtime to avoid guest clock windback")
 	}
+	if detail.IsWindows && detail.VideoModel == "qxl" {
+		warns = append(warns, "Windows VM uses 'qxl' video model (known WDDM/Looking Glass/RDP conflict); prefer 'none', 'std', or 'virtio'")
+	}
+	if detail.IsWindows && backend.Kind() == HypervisorLibvirt && !detail.HasHyperV {
+		warns = append(warns, "Windows libvirt domain lacks <hyperv> enlightenments; add <features><hyperv>...</hyperv></features> for stability and performance")
+	}
 
 	// Host daemon readiness (informational warning if daemons are inactive).
 	if active, err := h.IsUnitActive(ctx, "nvidia-vgpu-mgr.service"); err == nil && !active {
@@ -267,6 +283,7 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 		}
 	}
 
+	defaultVGPUParams, hasDefaultVGPUParams := ReadDefaultVGPUParams(h)
 	ourCount := 0
 	hasLargeVFBAR1 := false
 	for _, a := range detail.HostPCIs {
@@ -285,11 +302,12 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 		if detail.Hypervisor == HypervisorProxmox && !a.ViaArgs && !a.PCIe {
 			warns = append(warns, fmt.Sprintf("%s (%s): pcie=1 is not set", a.Slot, a.VF))
 		}
-		if detail.Hypervisor == HypervisorLibvirt && a.Managed {
+		if detail.Hypervisor == HypervisorLibvirt && a.IsManaged() {
 			errs = append(errs, fmt.Sprintf("%s (%s): libvirt hostdev has managed='yes' (must be managed='no'); run 'sudo geforce-sriov vm attach %s --vf %s'", a.Slot, a.VF, detail.ID, a.VF))
 		}
 
 		// Check cross-VM VF sharing.
+		heldByOtherRunning := false
 		for _, other := range allVMs {
 			if other.ID == detail.ID && other.Hypervisor == detail.Hypervisor {
 				continue
@@ -299,6 +317,7 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 					continue
 				}
 				if other.Running {
+					heldByOtherRunning = true
 					errs = append(errs, fmt.Sprintf("VF %s is currently held by running VM '%s'", a.VF, other.ID))
 				} else {
 					warns = append(warns, fmt.Sprintf("VF %s is also referenced by stopped VM '%s' (do not run both simultaneously)", a.VF, other.ID))
@@ -309,19 +328,73 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 		// Inspect sysfs VF state when present.
 		if ours {
 			drv := ReadVFDriver(h, a.VF)
-			if drv != "" && drv != "nvidia" && drv != "vfio-pci" {
+			switch {
+			case drv == "":
+				errs = append(errs, fmt.Sprintf("VF %s has no kernel driver bound (expected nvidia; run 'sudo geforce-sriov activate')", a.VF))
+			case drv == "vfio-pci" && !detail.Running && !heldByOtherRunning:
+				warns = append(warns, fmt.Sprintf("VF %s is bound to vfio-pci while VM '%s' is stopped (orphaned vfio-pci binding)", a.VF, detail.ID))
+			case drv != "nvidia" && drv != "vfio-pci":
 				errs = append(errs, fmt.Sprintf("VF %s is bound to %q instead of nvidia/vfio-pci", a.VF, drv))
 			}
 			if pwr := ReadVFPowerControl(h, a.VF); pwr != "" && pwr != "on" {
 				warns = append(warns, fmt.Sprintf("VF %s power/control is %q (expected 'on')", a.VF, pwr))
 			}
 			curType := ReadVFCurrentType(h, a.VF)
-			wantType := a.MdevType
+			wantType := a.PersistedType
+			if wantType == 0 {
+				wantType = a.MdevType
+			}
 			if wantType == 0 {
 				wantType = PlannedTypeForVF(h, cfg, card, a.VF)
 			}
-			if detail.Hypervisor == HypervisorLibvirt && curType == 0 && wantType > 0 {
-				warns = append(warns, fmt.Sprintf("VF %s current_vgpu_type is 0 in sysfs (expected %d before starting libvirt domain)", a.VF, wantType))
+			if detail.Hypervisor == HypervisorLibvirt && !a.ViaMdev {
+				if curType == 0 {
+					if wantType > 0 {
+						errs = append(errs, fmt.Sprintf(
+							"VF %s current_vgpu_type is 0 in sysfs (expected %d before starting libvirt domain); fix with 'sudo geforce-sriov retype %s' or 'sudo geforce-sriov vm attach %s --vf %s --type %d'",
+							a.VF, wantType, a.VF, detail.ID, a.VF, wantType,
+						))
+					} else {
+						errs = append(errs, fmt.Sprintf(
+							"VF %s current_vgpu_type is 0 in sysfs; fix with 'sudo geforce-sriov retype %s' or 'sudo geforce-sriov vm attach %s --vf %s --type <TYPE_ID>'",
+							a.VF, a.VF, detail.ID, a.VF,
+						))
+					}
+				} else if a.PersistedType > 0 && curType != a.PersistedType {
+					warns = append(warns, fmt.Sprintf(
+						"VF %s current_vgpu_type is %d in sysfs, differs from persisted domain metadata type %d (run 'sudo geforce-sriov retype %s' or let the libvirt prepare hook retype on start)",
+						a.VF, curType, a.PersistedType, a.VF,
+					))
+				}
+			}
+
+			// Check configured vgpu_params (override_bar1_size=1 / frame_rate_limiter=0) against
+			// per-VF nvidia/vgpu_params and module default_vgpu_params when present in sysfs.
+			if cfgParams := cfg.VFParamsForCard(card.PF); len(cfgParams) > 0 {
+				var requiredKeys []string
+				for _, p := range cfgParams {
+					if p.Key == "override_bar1_size" || p.Key == "frame_rate_limiter" {
+						requiredKeys = append(requiredKeys, p.Key+"="+p.Value)
+					}
+				}
+				if len(requiredKeys) > 0 {
+					vfParamsPath := h.SysfsPath("bus", "pci", "devices", a.VF.String(), "nvidia", "vgpu_params")
+					_, hasVFParamsFile := h.Stat(vfParamsPath)
+					liveVFParams := ReadVFParams(h, a.VF)
+					if curType > 0 && hasVFParamsFile == nil {
+						for _, req := range requiredKeys {
+							if !strings.Contains(liveVFParams, req) && !defaultParamsCoverPF(defaultVGPUParams, card.PF, req) {
+								warns = append(warns, fmt.Sprintf("VF %s nvidia/vgpu_params is missing configured %s (run 'sudo geforce-sriov retype %s')", a.VF, req, a.VF))
+							}
+						}
+					} else if curType == 0 && hasDefaultVGPUParams {
+						for _, req := range requiredKeys {
+							if !defaultParamsCoverPF(defaultVGPUParams, card.PF, req) {
+								warns = append(warns, fmt.Sprintf("VF %s: nvidia_vgpu_vfio default_vgpu_params is missing configured %s (run 'sudo geforce-sriov activate')", a.VF, req))
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -332,6 +405,27 @@ func cmdCheck(ctx context.Context, h sys.Host, cfg config.Config, defaultHV stri
 
 	if ourCount == 0 {
 		fmt.Fprintf(stdout, "VM %s (%s): no vGPU VF attached yet. Next: sudo geforce-sriov vm attach %s\n", detail.ID, vmStateLabel(detail.VMInfo), detail.ID)
+	}
+	var infoParts []string
+	if detail.VideoModel != "" {
+		infoParts = append(infoParts, "video="+detail.VideoModel)
+	}
+	if detail.HasQGA {
+		infoParts = append(infoParts, "qga=yes")
+	} else {
+		infoParts = append(infoParts, "qga=no")
+	}
+	if detail.Shmem != "" {
+		infoParts = append(infoParts, "shmem="+detail.Shmem)
+	}
+	if detail.HasHyperV {
+		infoParts = append(infoParts, "hyperv=yes")
+	}
+	if detail.KVMHidden {
+		infoParts = append(infoParts, "kvm_hidden=yes")
+	}
+	if len(infoParts) > 0 {
+		fmt.Fprintf(stdout, "INFO  VM %s: %s\n", detail.ID, strings.Join(infoParts, " "))
 	}
 	for _, w := range warns {
 		fmt.Fprintf(stdout, "WARN  %s\n", w)
@@ -358,9 +452,10 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 	typeID := fs.Int("type", 0, "vGPU type ID (e.g. 1519)")
 	gpuStr := fs.String("gpu", "", "GPU PF PCI address")
 	printOnly := fs.Bool("print", false, "print hypervisor attach snippet without modifying any VM")
-	setLocaltime := fs.Bool("localtime", false, "set localtime=1 on Windows Proxmox VMs")
+	setLocaltime := fs.Bool("localtime", false, "set localtime on Windows VMs (Proxmox/libvirt)")
 	isoPath := fs.String("iso", "", "optional guest-tools ISO path/volid to attach alongside the VF")
 	noGuestTools := fs.Bool("no-guest-tools", false, "do not attach the guest-tools ISO automatically")
+	noISO := fs.Bool("no-iso", false, "alias for --no-guest-tools")
 
 	valFlags := map[string]bool{
 		"--hypervisor": true, "--vf": true, "--type": true,
@@ -447,7 +542,7 @@ func cmdAttach(ctx context.Context, h sys.Host, cfg config.Config, defaultHV str
 	}
 
 	attachISO := *isoPath
-	if attachISO == "" && !*noGuestTools && cfg.GuestTools && backend.Kind() == HypervisorProxmox {
+	if attachISO == "" && !*noGuestTools && !*noISO && cfg.GuestTools && (backend.Kind() == HypervisorProxmox || backend.Kind() == HypervisorLibvirt) {
 		if loc, err := LocateGuestISO(ctx, h, cfg, ""); err == nil {
 			if _, statErr := h.Stat(loc.Path); statErr == nil {
 				attachISO = loc.VMRef()
@@ -1020,10 +1115,12 @@ func formatAttachmentSummary(a Attachment) string {
 		return fmt.Sprintf("mapping=%s (no mdev=)", a.MappingName)
 	case a.MdevType > 0:
 		return fmt.Sprintf("%s mdev=nvidia-%d", a.Slot, a.MdevType)
-	case a.Managed:
+	case a.IsManaged():
 		return "hostdev managed=yes"
 	case strings.HasPrefix(a.Slot, "hostpci"):
 		return a.Slot + " (no mdev=)"
+	case a.PersistedType > 0:
+		return fmt.Sprintf("hostdev managed=no (type=%d)", a.PersistedType)
 	default:
 		return "hostdev managed=no"
 	}
@@ -1033,13 +1130,128 @@ func quickAttachmentStatus(vm VMInfo, a Attachment) string {
 	if vm.Hypervisor == HypervisorProxmox && !a.ViaArgs && a.MdevType == 0 {
 		return "ERROR(no mdev=)"
 	}
-	if vm.Hypervisor == HypervisorLibvirt && a.Managed {
+	if vm.Hypervisor == HypervisorLibvirt && a.IsManaged() {
 		return "ERROR(managed=yes)"
 	}
 	if !IsQ35Machine(vm.Machine) && vm.Machine != "" {
 		return "WARN(non-q35)"
 	}
 	return "ok"
+}
+
+// --- vm prepare-libvirt <DOMAIN> ---
+
+func cmdPrepareLibvirt(_ context.Context, h sys.Host, cfg config.Config, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("vm prepare-libvirt", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "geforce-sriov: vm prepare-libvirt requires a domain name")
+		return ExitUsage
+	}
+	domain := strings.TrimSpace(fs.Arg(0))
+
+	var rawXML string
+	if stdin != nil && !h.IsTTY(0) {
+		if data, err := io.ReadAll(io.LimitReader(stdin, 4<<20)); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+			rawXML = string(data)
+		}
+	}
+	if rawXML == "" {
+		xmlPath := h.RootPath("etc", "libvirt", "qemu", domain+".xml")
+		data, err := h.ReadFile(xmlPath)
+		if err != nil {
+			// Non-existent or transient non-vGPU domain: strict no-op (exit 0).
+			return ExitOK
+		}
+		rawXML = string(data)
+	}
+
+	entries := ParseLibvirtMetadataVGPUs(rawXML)
+	if len(entries) == 0 {
+		// Strict no-op for non-vGPU domains.
+		return ExitOK
+	}
+
+	for _, entry := range entries {
+		vf := entry.VF
+		if err := WriteVFPowerOn(h, vf); err != nil {
+			fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s power/control=on failed: %v\n", domain, vf, err)
+			return ExitFail
+		}
+		cur := ReadVFCurrentType(h, vf)
+		if cur != entry.Type {
+			if cur != 0 {
+				if err := WriteVFCurrentType(h, vf, 0); err != nil {
+					fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s reset type %d->0 failed: %v\n", domain, vf, cur, err)
+					return ExitFail
+				}
+			}
+			if err := WriteVFCurrentType(h, vf, entry.Type); err != nil {
+				fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s set type %d failed: %v\n", domain, vf, entry.Type, err)
+				return ExitFail
+			}
+			if got := ReadVFCurrentType(h, vf); got != entry.Type {
+				fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: VF %s current_vgpu_type reads %d after writing %d\n", domain, vf, got, entry.Type)
+				return ExitFail
+			}
+		}
+		// Apply configured vgpu_params for this VF's parent PF when available.
+		if pf, ok := resolveVFParentPF(h, vf); ok {
+			if payload := config.FormatVFParams(cfg.VFParamsForCard(pf)); payload != "" {
+				paramsPath := h.SysfsPath("bus", "pci", "devices", vf.String(), "nvidia", "vgpu_params")
+				if _, statErr := h.Stat(paramsPath); statErr == nil && ReadVFParams(h, vf) != payload {
+					if err := WriteVFParams(h, vf, payload); err != nil {
+						fmt.Fprintf(stderr, "geforce-sriov: prepare-libvirt %s: warning: VF %s vgpu_params write failed: %v\n", domain, vf, err)
+					}
+				}
+			}
+		}
+		fmt.Fprintf(stdout, "prepare-libvirt %s: VF %s ready (type %d)\n", domain, vf, entry.Type)
+	}
+	return ExitOK
+}
+
+func resolveVFParentPF(h sys.Host, vf devices.BDF) (devices.BDF, bool) {
+	target, err := h.Readlink(h.SysfsPath("bus", "pci", "devices", vf.String(), "physfn"))
+	if err != nil {
+		return devices.BDF{}, false
+	}
+	pf, err := devices.ParsePF(filepath.Base(target))
+	if err != nil {
+		return devices.BDF{}, false
+	}
+	return pf, true
+}
+
+// defaultParamsCoverPF reports whether nvidia_vgpu_vfio's default_vgpu_params string
+// applies req (e.g. "override_bar1_size=1") to pf (either globally or under pf's
+// per-PF stanza "0000:bb:dd.f:...").
+func defaultParamsCoverPF(raw string, pf devices.BDF, req string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	pfPrefix := pf.String() + ":"
+	for _, stanza := range strings.Split(raw, ";") {
+		stanza = strings.TrimSpace(stanza)
+		if stanza == "" {
+			continue
+		}
+		if strings.HasPrefix(stanza, pfPrefix) {
+			if strings.Contains(stanza[len(pfPrefix):], req) {
+				return true
+			}
+		} else if !strings.Contains(stanza, ":") {
+			// Global fallback stanza without a PF prefix.
+			if strings.Contains(stanza, req) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractLeadingHypervisor(args []string) ([]string, string) {

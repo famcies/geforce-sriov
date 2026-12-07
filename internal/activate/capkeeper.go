@@ -2,6 +2,7 @@ package activate
 
 import (
 	"context"
+	"encoding/xml"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -12,7 +13,10 @@ import (
 	"github.com/noon-at-cgn/geforce-sriov/internal/sys"
 )
 
-const pveTypeAmbiguous = -1
+const (
+	pveTypeAmbiguous   = -1
+	libvirtMetadataURI = "https://github.com/noon-at-cgn/geforce-sriov/ns/1"
+)
 
 // RunRetype implements `geforce-sriov retype [VF]` and the Proxmox `capkeeper` watch.
 //
@@ -79,10 +83,13 @@ func repairSingleVF(ctx context.Context, host sys.Host, cfg config.Config, vfFil
 
 	wantType := expectedVFType(cfg, pf, vfIdx)
 	if wantType == 0 {
-		// Fall back to Proxmox VM mdev= assignment or current non-zero type.
+		// Fall back to Proxmox VM mdev= assignment, libvirt <geforce-sriov:vgpu> metadata,
+		// or the VF's current non-zero sysfs type.
 		pveTypes := scanProxmoxVFTypes(host)
 		if t := pveTypes[vf]; t > 0 {
 			wantType = t
+		} else if lvTypes := scanLibvirtVFTypes(host); lvTypes[vf] > 0 {
+			wantType = lvTypes[vf]
 		} else {
 			wantType = readVFCurrentType(host, vf)
 		}
@@ -260,4 +267,84 @@ func scanProxmoxVFTypes(host sys.Host) map[devices.BDF]int {
 		}
 	}
 	return out
+}
+
+// scanLibvirtVFTypes extracts unambiguous VF -> vGPU type ID mappings from
+// `<geforce-sriov:vgpu vf="..." type="..."/>` metadata inside `/etc/libvirt/qemu/*.xml`.
+// If two domains reference the same VF with different types, that VF is marked
+// ambiguous (pveTypeAmbiguous) so the libvirt prepare hook handles dynamic switching.
+func scanLibvirtVFTypes(host sys.Host) map[devices.BDF]int {
+	out := make(map[devices.BDF]int)
+	xmlDir := rootRel(host, "/etc/libvirt/qemu")
+	entries, err := host.ReadDir(xmlDir)
+	if err != nil {
+		return out
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".xml") {
+			continue
+		}
+		data, err := host.ReadFile(filepath.Join(xmlDir, de.Name()))
+		if err != nil {
+			continue
+		}
+		for vf, vgpuType := range parseLibvirtMetadataVFTypes(string(data)) {
+			if existing, exists := out[vf]; !exists {
+				out[vf] = vgpuType
+			} else if existing != vgpuType {
+				out[vf] = pveTypeAmbiguous
+			}
+		}
+	}
+	return out
+}
+
+func parseLibvirtMetadataVFTypes(raw string) map[devices.BDF]int {
+	dec := xml.NewDecoder(strings.NewReader(raw))
+	inMetadata := false
+	metaDepth := 0
+	found := make(map[devices.BDF]int)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if !inMetadata {
+				if t.Name.Local == "metadata" {
+					inMetadata = true
+					metaDepth = 1
+				}
+				continue
+			}
+			metaDepth++
+			if t.Name.Local == "vgpu" && (t.Name.Space == libvirtMetadataURI || t.Name.Space == "") {
+				var vfStr, typeStr string
+				for _, a := range t.Attr {
+					switch a.Name.Local {
+					case "vf":
+						vfStr = strings.TrimSpace(a.Value)
+					case "type":
+						typeStr = strings.TrimSpace(a.Value)
+					}
+				}
+				if vfStr != "" && typeStr != "" {
+					if bdf, err := devices.ParseBDF(vfStr); err == nil {
+						if tid, err := strconv.Atoi(typeStr); err == nil && tid > 0 {
+							found[bdf] = tid
+						}
+					}
+				}
+			}
+		case xml.EndElement:
+			if inMetadata {
+				metaDepth--
+				if metaDepth <= 0 {
+					inMetadata = false
+				}
+			}
+		}
+	}
+	return found
 }

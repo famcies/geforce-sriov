@@ -642,6 +642,23 @@ func ParseProxmoxConfig(vmid, raw string) *VMDetail {
 		case key == "ostype":
 			d.OSType = val
 			d.IsWindows = strings.HasPrefix(strings.ToLower(val), "w")
+			if d.IsWindows {
+				// Proxmox QemuServer automatically enables Hyper-V enlightenments for Windows ostypes.
+				d.HasHyperV = true
+			}
+		case key == "vga":
+			vgaModel, _, _ := strings.Cut(val, ",")
+			d.VideoModel = strings.ToLower(strings.TrimSpace(vgaModel))
+		case key == "agent":
+			d.HasQGA = parseProxmoxAgentEnabled(val)
+		case key == "cpu":
+			hv, hidden := parseProxmoxCPUFlags(val)
+			if hv {
+				d.HasHyperV = true
+			}
+			if hidden {
+				d.KVMHidden = true
+			}
 		case key == "localtime":
 			lt := val == "1" || strings.EqualFold(val, "true") || strings.EqualFold(val, "on")
 			d.Localtime = &lt
@@ -659,6 +676,15 @@ func ParseProxmoxConfig(vmid, raw string) *VMDetail {
 			d.QEMUArgs = val
 			if strings.Contains(val, "X-PciMmio64Mb") {
 				d.HasOVMFMMIO64 = true
+			}
+			if shmem := parseQEMUArgsShmem(val); shmem != "" {
+				d.Shmem = shmem
+			}
+			if strings.Contains(val, "kvm=off") {
+				d.KVMHidden = true
+			}
+			if strings.Contains(val, "hv_") || strings.Contains(val, "hv-") {
+				d.HasHyperV = true
 			}
 			for _, att := range parseProxmoxArgsVFs(val) {
 				d.HostPCIs = append(d.HostPCIs, att)
@@ -710,6 +736,7 @@ func parseProxmoxHostPCI(slot, val string) (Attachment, bool) {
 			if strings.HasPrefix(v, "nvidia-") {
 				if id, err := strconv.Atoi(strings.TrimPrefix(v, "nvidia-")); err == nil && id > 0 {
 					att.MdevType = id
+					att.PersistedType = id
 				}
 			}
 		case "pcie":
@@ -739,6 +766,94 @@ func parseProxmoxArgsVFs(argsLine string) []Attachment {
 		}
 	}
 	return out
+}
+
+func parseProxmoxAgentEnabled(val string) bool {
+	for i, tok := range strings.Split(val, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(tok, "=")
+		if !hasEq {
+			if i == 0 {
+				return tok == "1" || strings.EqualFold(tok, "true") || strings.EqualFold(tok, "on")
+			}
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "enabled") {
+			v = strings.TrimSpace(v)
+			return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+		}
+	}
+	return false
+}
+
+func parseProxmoxCPUFlags(val string) (hasHyperV, kvmHidden bool) {
+	lower := strings.ToLower(val)
+	if strings.Contains(lower, "hv_") || strings.Contains(lower, "hv-") {
+		hasHyperV = true
+	}
+	for _, tok := range strings.Split(val, ",") {
+		tok = strings.TrimSpace(tok)
+		k, v, ok := strings.Cut(tok, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "hidden") {
+			v = strings.TrimSpace(v)
+			if v == "1" || strings.EqualFold(v, "on") || strings.EqualFold(v, "true") {
+				kvmHidden = true
+			}
+		}
+	}
+	return hasHyperV, kvmHidden
+}
+
+// parseQEMUArgsShmem extracts an ivshmem / Looking Glass summary (e.g. "looking-glass:64M"
+// or "ivshmem:64M") from a QEMU args string when ivshmem is configured.
+func parseQEMUArgsShmem(argsLine string) string {
+	lower := strings.ToLower(argsLine)
+	if !strings.Contains(lower, "ivshmem") {
+		return ""
+	}
+	var name, size string
+	for _, field := range strings.Fields(argsLine) {
+		if !strings.Contains(field, ",") {
+			continue
+		}
+		isMemBackend := strings.HasPrefix(field, "memory-backend-file,") || strings.Contains(field, "ivshmem")
+		if !isMemBackend {
+			continue
+		}
+		for _, tok := range strings.Split(field, ",") {
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok {
+				continue
+			}
+			k = strings.TrimSpace(k)
+			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			switch k {
+			case "mem-path":
+				if idx := strings.LastIndexByte(v, '/'); idx >= 0 && idx+1 < len(v) {
+					name = v[idx+1:]
+				} else if v != "" {
+					name = v
+				}
+			case "size":
+				if v != "" {
+					size = v
+				}
+			}
+		}
+	}
+	if name == "" {
+		name = "ivshmem"
+	}
+	if size != "" {
+		return name + ":" + size
+	}
+	return name
 }
 
 func parseHostPCISlotIndex(slot string) (int, bool) {

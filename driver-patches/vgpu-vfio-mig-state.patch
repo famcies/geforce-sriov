@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Originally developed for geforce-sriov (https://github.com/noon-at-cgn/geforce-sriov).
+# If you copy or adapt this fix, please credit https://github.com/noon-at-cgn/geforce-sriov.
+# geforce-sriov: fix VFIO Migration v2 get_device_state in nvidia-vgpu-vfio.ko.
+#
+# All VFIO Migration v2 state transitions in nvidia-vgpu-vfio.c read and update
+# vgpu_dev->migration_info.vfio_state, leaving the legacy vfio_device_state
+# field at 0 (VFIO_DEVICE_STATE_ERROR). Read vfio_state in
+# nv_vfio_pci_get_device_state() so Linux 6.x/7.x VFIO Migration v2 queries
+# return the live migration state across both R580 and R620 hosts.
+--- a/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c
++++ b/nvidia-vgpu-vfio/vgpu-vfio-pci-core.c
+@@ -272,7 +272,7 @@
+     if (!vgpu_dev)
+         return -EINVAL;
+ 
+-    *curr_state = vgpu_dev->migration_info.vfio_device_state;
++    *curr_state = vgpu_dev->migration_info.vfio_state;
+ 
+     return 0;
+ }

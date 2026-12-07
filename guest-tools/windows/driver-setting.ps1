@@ -1,5 +1,5 @@
 # driver-setting.ps1: the guest setting of the NVIDIA vGPU display adapter(s) of a Windows guest: RMSetVgpuGspPluginOffloadMode=0.
-#   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 apply [-ForcePatch]    (run as administrator; install.cmd does this)
+#   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 apply [-ForcePatch] [-SkipHags]   (run as administrator; install.cmd does this)
 #   powershell -ExecutionPolicy Bypass -File driver-setting.ps1 status
 # On an Ampere-only guest (unless -ForcePatch is set), NVIDIA's stock guest driver needs no guest patches or this DWORD, so apply skips it.
 # Without this DWORD on Ada or Blackwell the adapter shows Code 43. It must be in the adapter's display-class key AND in the nvlddmkm service key.
@@ -14,7 +14,8 @@
 # uninstall puts them back (Invoke-HagsRestore).
 param(
 	[ValidateSet('apply', 'status')][string]$Action,
-	[switch]$ForcePatch
+	[switch]$ForcePatch,
+	[switch]$SkipHags
 )
 $ErrorActionPreference = 'Stop'
 $NAME = 'RMSetVgpuGspPluginOffloadMode'
@@ -89,28 +90,153 @@ function Get-ObjProp($obj, $prop) {
 	if ($p) { $p.Value }
 }
 
-function Get-HagsQualifyingDevices($devs) {   # present Blackwell adapters (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
+function Get-VideoControllerDriverPaths($infName) {
+	try {
+		foreach ($c in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
+			if ("$($c.InfFilename)" -ieq "$infName" -and $c.InstalledDisplayDrivers) {
+				"$($c.InstalledDisplayDrivers)"
+			}
+		}
+	} catch {}
+}
+function Invoke-PnpUtilEnumDrivers {
+	$o = & pnputil.exe /enum-drivers 2>&1
+	if ($LASTEXITCODE -ne 0) { throw "pnputil /enum-drivers failed ($LASTEXITCODE)" }
+	@($o | ForEach-Object { "$_" })
+}
+function Test-GridInfPackage {   # fast zero-DISM check whether $InfName is NVIDIA's vGPU package (nvgridsw.inf)
+	param(
+		[string]$InfName,
+		[string]$ClassKey,
+		[hashtable]$Cache
+	)
+	if (-not $InfName) { return $false }
+	# 1. Primary (<5 ms): direct INF inspection under %SystemRoot%\INF\$InfName (first ~150 lines) or DriverStore path in registry / Win32_VideoController.
+	if ($env:SystemRoot) {
+		$infFile = Join-Path (Join-Path $env:SystemRoot 'INF') $InfName
+		if (Test-Path -LiteralPath $infFile -PathType Leaf) {
+			try {
+				$lines = @(Get-Content -LiteralPath $infFile -TotalCount 150 -ErrorAction Stop)
+				if ($lines.Count -gt 0) {
+					return (($lines -join "`n") -match 'nvgridsw\.(?:cat|inf)')
+				}
+			} catch {}
+		}
+	}
+	if ($ClassKey) {
+		foreach ($valName in 'InstalledDisplayDrivers', 'DriverStorePath') {
+			$v = Get-RegVal $ClassKey $valName
+			if ($v) {
+				$joined = @($v) -join "`n"
+				if ($joined -match 'FileRepository[\\/]nvgridsw\.inf_') { return $true }
+				if ($joined -match 'FileRepository[\\/][^\\/]+\.inf_') { return $false }
+			}
+		}
+	}
+	$vcPaths = @(Get-VideoControllerDriverPaths $InfName)
+	if ($vcPaths.Count -gt 0) {
+		$joined = $vcPaths -join "`n"
+		if ($joined -match 'FileRepository[\\/]nvgridsw\.inf_') { return $true }
+		if ($joined -match 'FileRepository[\\/][^\\/]+\.inf_') { return $false }
+	}
+	# 2. Secondary (~50 ms): inbox pnputil /enum-drivers, locale-independent blank-line stanzas (match filenames only, never English header labels).
+	$pnpLines = $null
+	if ($null -ne $Cache -and $Cache.ContainsKey('pnpLines')) {
+		$pnpLines = $Cache['pnpLines']
+	} else {
+		try {
+			$pnpLines = @(Invoke-PnpUtilEnumDrivers)
+		} catch {
+			$pnpLines = @()
+		}
+		if ($null -ne $Cache) { $Cache['pnpLines'] = $pnpLines }
+	}
+	if ($pnpLines.Count -gt 0) {
+		$raw = $pnpLines -join "`n"
+		$stanzas = @($raw -split '(?:\r?\n){2,}' | Where-Object { $_ -match '\.inf(?![A-Za-z0-9_.-])' })
+		if ($stanzas.Count -gt 0) {
+			$infPat = '(?<![A-Za-z0-9_.-])' + [regex]::Escape($InfName) + '(?![A-Za-z0-9_.-])'
+			foreach ($stanza in $stanzas) {
+				if ($stanza -match $infPat -and $stanza -match '(?:^|[\s\\/:])nvgridsw\.inf(?![A-Za-z0-9_.-])') { return $true }
+			}
+			return $false
+		}
+	}
+	# 3. Last-resort fallback: Get-WindowsDriver -Online (DISM), only when neither direct INF/DriverStore nor pnputil could determine.
 	$gridInfs = $null
-	foreach ($d in @($devs)) {
+	if ($null -ne $Cache -and $Cache.ContainsKey('gridInfs')) {
+		$gridInfs = $Cache['gridInfs']
+	} else {
+		try {
+			$gridInfs = @(Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '(?:^|[\\/])nvgridsw\.inf$' } | ForEach-Object Driver)
+		} catch {
+			Write-Warning "Cannot query installed driver packages (Get-WindowsDriver failed: $_); skipping hardware-accelerated GPU scheduling check."
+			if ($null -ne $Cache) { $Cache['dismError'] = "$_" }
+			$gridInfs = @()
+		}
+		if ($null -ne $Cache) { $Cache['gridInfs'] = $gridInfs }
+	}
+	($gridInfs -contains $InfName)
+}
+function Get-HagsQualifyingDevices {   # present Blackwell adapters (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
+	param(
+		$Devs,
+		[string]$ExpectedVersion,
+		[hashtable]$Cache
+	)
+	if ($null -eq $Cache) { $Cache = @{} }
+	$expect21x = "$ExpectedVersion" -match '^62\d\.'
+	foreach ($d in @($Devs)) {
 		if (-not (Test-BlackwellDevice $d)) { continue }
+		# When install.ps1 just installed a 62x vGPU driver from the disc and setup.exe returned reboot-pending (1/3010),
+		# the registry may still hold the previous driver version (e.g. 582.53) or an empty DriverVersion/InfPath until reboot.
+		if ($expect21x) { $d; continue }
 		# This adapter's own driver, not another NVIDIA package on the guest. 32.0.16.2140 means 621.40 (21.x), 32.0.15.8253 582.53 (19.x).
 		if ((Get-RegVal $d.ClassKey 'DriverVersion') -notmatch '^\d+\.\d+\.\d*6\.2\d{3}$') { continue }
 		# The bound INF decides, not the ID: a consumer or passthrough driver of the same version is not NVIDIA's vGPU driver.
 		$inf = Get-RegVal $d.ClassKey 'InfPath'
 		if (-not $inf) { Write-Warning "Cannot identify the NVIDIA driver package for $($d.InstanceId)."; continue }
-		if ($null -eq $gridInfs) {
-			try {
-				$gridInfs = @(Get-WindowsDriver -Online | Where-Object { $_.OriginalFileName -match '(?:^|[\\/])nvgridsw\.inf$' } | ForEach-Object Driver)
-			} catch {
-				Write-Warning "Cannot query installed driver packages (Get-WindowsDriver failed: $_); skipping hardware-accelerated GPU scheduling check."
-				$gridInfs = @()
-			}
-		}
-		if ($gridInfs -contains $inf) { $d }
+		if (Test-GridInfPackage $inf $d.ClassKey $Cache) { $d }
 	}
 }
-function Test-HagsNeeded($devs) {   # a present Blackwell adapter (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
-	[bool]@(Get-HagsQualifyingDevices $devs).Count
+function Test-HagsNeeded {   # a present Blackwell adapter (also with Code 43) bound to NVIDIA's 21.x vGPU driver package
+	param(
+		$Devs,
+		[string]$ExpectedVersion,
+		[hashtable]$Cache
+	)
+	[bool]@(Get-HagsQualifyingDevices $Devs -ExpectedVersion $ExpectedVersion -Cache $Cache).Count
+}
+function Get-HagsSkipReason {   # human-readable explanation why present Blackwell adapter(s) did not qualify for HAGS
+	param(
+		$BlackwellDevs,
+		[string]$ExpectedVersion,
+		[hashtable]$Cache
+	)
+	if ($null -eq $Cache) { $Cache = @{} }
+	$reasons = @()
+	foreach ($d in @($BlackwellDevs)) {
+		$ver = Get-RegVal $d.ClassKey 'DriverVersion'
+		if (-not $ver) {
+			$reasons += "$($d.InstanceId): DriverVersion is empty/not yet bound in registry"
+			continue
+		}
+		if ("$ver" -notmatch '^\d+\.\d+\.\d*6\.2\d{3}$') {
+			$reasons += "$($d.InstanceId): detected DriverVersion $ver (requires 21.x / 62x vGPU driver)"
+			continue
+		}
+		$inf = Get-RegVal $d.ClassKey 'InfPath'
+		if (-not $inf) {
+			$reasons += "$($d.InstanceId): InfPath is missing in registry (DriverVersion $ver)"
+			continue
+		}
+		if ($Cache.ContainsKey('dismError') -and $Cache['dismError']) {
+			$reasons += "$($d.InstanceId): driver package check failed for $inf ($($Cache['dismError']))"
+		} else {
+			$reasons += "$($d.InstanceId): bound INF '$inf' (DriverVersion $ver) is not NVIDIA's vGPU package (nvgridsw.inf)"
+		}
+	}
+	if ($reasons.Count) { $reasons -join '; ' } else { 'no qualifying Blackwell 21.x vGPU adapter detected' }
 }
 function Get-HagsRecord {   # the values as the tools found them, saved once before the first write
 	Join-Path (Join-Path $env:ProgramData 'geforce-sriov') 'hags.xml'
@@ -239,7 +365,7 @@ function Test-GuestDwordsNeeded($devs) {   # any key that does not hold every DW
 	}
 	$false
 }
-function Invoke-GspApply([switch]$ForcePatch) {
+function Invoke-GspApply([switch]$ForcePatch, [switch]$SkipHags) {
 	$devs = @(Get-NvDisplayDevices)
 	if (-not $devs.Count) { Write-Host 'No NVIDIA display adapter with an installed driver was found. Install the NVIDIA vGPU guest driver first, then run this again.'; return 1 }
 	if (-not $ForcePatch -and (Test-AmpereOnlyDevices $devs)) {
@@ -255,6 +381,21 @@ function Invoke-GspApply([switch]$ForcePatch) {
 		}
 	}
 	if (-not $changed.Count) { Write-Host "$((@(Get-GuestDwords $devs) | ForEach-Object { $_.Name }) -join ', ') already set in every key." }
+	if (-not $SkipHags -and (Test-HagsNeeded $devs)) {
+		$record = Get-HagsRecord
+		$recorded = Test-Path -LiteralPath $record
+		$current = Get-HagsCurrent
+		$hagsAction = Get-HagsAction $true $false $recorded $current $HAGS_VALUES
+		if ($hagsAction -eq 'apply') {
+			$failed = @(Invoke-HagsApply $record $recorded $current $HAGS_VALUES)
+			if ($failed.Count) {
+				Write-Host "$($failed -join ' and ') did not read back as set, so Blackwell GPU scheduling is not configured. Run driver-setting.ps1 apply again."
+				return 1
+			}
+			Write-Host $HAGS_SENTENCE
+			Write-Host 'Restart Windows to apply HwSchMode=2 and RmDisableVgpuHwsBypass=1.'
+		}
+	}
 	# a present device is restarted when its key or the service key changed, or it is not OK; one that cannot be restarted is not a
 	# failure: the setting is in the registry and a computer restart applies it
 	foreach ($d in $devs) {
@@ -276,6 +417,6 @@ function Invoke-GspRemove {   # removes the setting from every key apply writes 
 }
 function Get-GspStatus { Get-NvDisplayDevices | ForEach-Object { "$($_.Name) status=$($_.Status) class=$(Get-RegVal $_.ClassKey $NAME)" }; "nvlddmkm=$(Get-RegVal $SVC $NAME)" }
 switch ($Action) {
-	'apply' { exit (Invoke-GspApply -ForcePatch:$ForcePatch) }
+	'apply' { exit (Invoke-GspApply -ForcePatch:$ForcePatch -SkipHags:$SkipHags) }
 	'status' { Get-GspStatus; Get-HagsStatus }
 }

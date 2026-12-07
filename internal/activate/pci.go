@@ -589,7 +589,6 @@ func rescanCard(ctx context.Context, host sys.Host, cfg config.Config, card *Car
 	}
 	card.PFBAR1TargetMiB = savedPFBAR1TargetMiB
 	card.PFBAR1Armed0x610 = savedPFBAR1Armed0x610
-	reprobeCompanions(host, *card, opts)
 	return nil
 }
 

@@ -35,6 +35,7 @@ sudo geforce-sriov setup --host-display=off
 ### Important rules for host display
 
 - **Power cycle on console toggle:** Switching between `off` and `console`/`desktop` on a selected boot display GPU rebuilds NVIDIA's modules. Power the machine fully **off and on** afterwards (not just a reboot). Switching between `console` and `desktop` only adds or removes user-space libraries and needs no reboot (just restart `display-manager`).
+- **DRM framebuffer mode:** `console` loads `nvidia_drm` with `modeset=1 fbdev=1` to keep the kernel text TTY active, while `desktop` loads `nvidia_drm` with `modeset=1 fbdev=0` to avoid `fbcon`/`nvkms` VT-switch hangs (text VTs remain blank when the display manager is stopped, while Xorg and Wayland remain fully GPU-accelerated).
 - **Scheduler constraint:** Host display only runs under the `best-effort` scheduler (NVIDIA's default). `equal-share` and `fixed-share` starve the host display server and are refused on the boot display GPU.
 - **VRAM usage:** A host desktop consumes several hundred MiB of VRAM. If a VM with a large vGPU profile fails to start with `Failed to alloc guest FB memory`, stop the desktop (`sudo systemctl stop display-manager`), start the VM, then restart the desktop, or pick a smaller profile.
 - **Dynamic VRAM placement:** Every patched `nvidia.ko` includes the `ada-placement` patch by default so Ada and Blackwell VMs allocate from contiguous free VRAM instead of colliding with host display or host CUDA reservations ([Ada support](ada.md#vm-video-memory)).

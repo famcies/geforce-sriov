@@ -503,6 +503,22 @@ func TestLibvirtXMLAttachDetachAndRollback(t *testing.T) {
 		case "change-media":
 			curXML = baseXML
 			return sys.ExecResult{}, nil
+		case "metadata":
+			// Simulate libvirt storing or removing <metadata><geforce-sriov:...>
+			if idx := strings.Index(curXML, "<metadata>"); idx >= 0 {
+				if endIdx := strings.Index(curXML, "</metadata>"); endIdx >= 0 {
+					curXML = curXML[:idx] + curXML[endIdx+len("</metadata>"):]
+				}
+			}
+			for i := 0; i < len(args); i++ {
+				if args[i] == "--set" && i+1 < len(args) {
+					payload := strings.Replace(args[i+1], "<vgpu ", "<geforce-sriov:vgpu xmlns:geforce-sriov='"+LibvirtMetadataURI+"' ", 1)
+					payload = strings.Replace(payload, "<vgpus>", "<geforce-sriov:vgpus xmlns:geforce-sriov='"+LibvirtMetadataURI+"'>", 1)
+					payload = strings.Replace(payload, "</vgpus>", "</geforce-sriov:vgpus>", 1)
+					curXML = strings.Replace(curXML, "</name>", "</name>\n  <metadata>"+payload+"</metadata>", 1)
+				}
+			}
+			return sys.ExecResult{}, nil
 		}
 		return sys.ExecResult{ExitCode: 1}, nil
 	}
@@ -573,17 +589,17 @@ func TestLibvirtXMLAttachDetachAndRollback(t *testing.T) {
 		t.Fatalf("expected managed='yes' fix via virsh define, got res=%+v err=%v", attFix, err)
 	}
 	parsedAfter, err := ParseLibvirtDomainXML("dev-linux", curXML)
-	if err != nil || len(parsedAfter.HostPCIs) != 1 || parsedAfter.HostPCIs[0].Managed {
-		t.Fatalf("expected managed=false after rewrite, got %+v (err=%v)", parsedAfter, err)
+	if err != nil || len(parsedAfter.HostPCIs) != 1 || parsedAfter.HostPCIs[0].Managed == nil || parsedAfter.HostPCIs[0].IsManaged() {
+		t.Fatalf("expected managed=false (non-nil) after rewrite, got %+v (err=%v)", parsedAfter, err)
 	}
 
-	// 6. Libvirt AttachISO and DetachISO.
+	// 6. Libvirt AttachISO and DetachISO (Q35 uses SATA sda..sdf, never sdz).
 	isoRes, err := b.AttachISO(ctx, "dev-linux", DefaultGuestISOPath)
-	if err != nil || !isoRes.Changed || isoRes.Slot != "sdz" {
+	if err != nil || !isoRes.Changed || isoRes.Slot != "sda" {
 		t.Fatalf("libvirt AttachISO failed: %+v err=%v", isoRes, err)
 	}
 	ejRes, err := b.DetachISO(ctx, "dev-linux")
-	if err != nil || !ejRes.Changed || ejRes.Slot != "sdz" {
+	if err != nil || !ejRes.Changed || ejRes.Slot != "sda" {
 		t.Fatalf("libvirt DetachISO failed: %+v err=%v", ejRes, err)
 	}
 }
